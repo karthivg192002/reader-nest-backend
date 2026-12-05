@@ -542,7 +542,15 @@ namespace iucs.readernest.application.Services
             }).ToList();
         }
 
-        public async Task<PayoutApprovalDto> DecideApprovalAsync(
+        public Task<PayoutApprovalDto> DecideApprovalAsync(
+            Guid payoutItemId,
+            Guid reviewerUserId,
+            DecidePayoutApprovalRequest request,
+            CancellationToken cancellationToken = default) =>
+            _unitOfWork.ExecuteInSerializableTransactionAsync(
+                ct => DecideApprovalCoreAsync(payoutItemId, reviewerUserId, request, ct), cancellationToken);
+
+        private async Task<PayoutApprovalDto> DecideApprovalCoreAsync(
             Guid payoutItemId,
             Guid reviewerUserId,
             DecidePayoutApprovalRequest request,
@@ -600,7 +608,7 @@ namespace iucs.readernest.application.Services
                 _ => "Not approved for payout",
             };
             var decisionNote = string.IsNullOrWhiteSpace(request.Note) ? label : $"{label}: {request.Note.Trim()}";
-            item.Note = string.IsNullOrEmpty(item.Note) ? decisionNote : $"{item.Note} ({decisionNote})";
+            item.Note = AppendPayoutItemNote(item.Note, decisionNote);
             item.AmountBeforeReview = fullAmount;
             item.Payout.TotalAmount += newAmount - item.Amount;
             item.Amount = newAmount;
@@ -781,18 +789,7 @@ namespace iucs.readernest.application.Services
             // Kept so the statement can always show what the line was first calculated at.
             item.AmountBeforeReview ??= item.Amount;
             var adjustmentNote = $"Adjusted from {item.Amount:0.00} to {request.NewAmount:0.00}: {reason}";
-            var combinedNote = string.IsNullOrEmpty(item.Note) ? adjustmentNote : $"{item.Note} ({adjustmentNote})";
-            // PayoutChange keeps the full reason and amounts independently of the statement note.
-            if (combinedNote.Length > PayoutItem.NoteMaxLength)
-            {
-                var length = Math.Min(adjustmentNote.Length, PayoutItem.NoteMaxLength);
-                if (char.IsHighSurrogate(adjustmentNote[length - 1]))
-                {
-                    length--;
-                }
-                combinedNote = adjustmentNote[..length];
-            }
-            item.Note = combinedNote;
+            item.Note = AppendPayoutItemNote(item.Note, adjustmentNote);
             // Adjusting a flagged item from the payout statement is the same decision as
             // making it on Payout Approvals — record it so it shows there as decided.
             if (item.RequiresReview)
@@ -818,7 +815,14 @@ namespace iucs.readernest.application.Services
             return (await BaseQuery().FirstAsync(p => p.Id == payoutId, cancellationToken)).ToDto();
         }
 
-        public async Task<PayoutDto> AddItemAsync(
+        public Task<PayoutDto> AddItemAsync(
+            Guid payoutId,
+            AddPayoutItemRequest request,
+            CancellationToken cancellationToken = default) =>
+            _unitOfWork.ExecuteInSerializableTransactionAsync(
+                ct => AddItemCoreAsync(payoutId, request, ct), cancellationToken);
+
+        private async Task<PayoutDto> AddItemCoreAsync(
             Guid payoutId,
             AddPayoutItemRequest request,
             CancellationToken cancellationToken = default)
@@ -926,6 +930,24 @@ namespace iucs.readernest.application.Services
             var when = DateTimeDisplay.ToLocal(session.ScheduledStartAtUtc, null);
             var description = session.Batch is { } batch ? $"{kind}, {when} ({batch.Name})" : $"{kind}, {when}";
             return description.Length > 300 ? description[..300] : description;
+        }
+
+        private static string AppendPayoutItemNote(string? existing, string addition)
+        {
+            var combined = string.IsNullOrEmpty(existing) ? addition : $"{existing} ({addition})";
+            if (combined.Length <= PayoutItem.NoteMaxLength)
+            {
+                return combined;
+            }
+
+            // The structured review fields and PayoutChange retain the full decision/reason.
+            // Prefer the newest information in the statement note when both cannot fit.
+            var length = Math.Min(addition.Length, PayoutItem.NoteMaxLength);
+            if (length > 0 && char.IsHighSurrogate(addition[length - 1]))
+            {
+                length--;
+            }
+            return addition[..length];
         }
 
         public async Task<PayoutDto> FinalizeAsync(Guid payoutId, CancellationToken cancellationToken = default)

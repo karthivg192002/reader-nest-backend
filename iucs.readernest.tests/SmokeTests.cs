@@ -877,11 +877,16 @@ namespace iucs.readernest.tests
             var reviewer = await _db.SeedUserAsync($"adm-{Guid.NewGuid():N}@test.com", "x", UserRole.Admin);
             var first = await FlagAClassAsync();
             Assert.Null(first.DeliveredMinutes); // no attendance recorded at all
+            var firstItem = await _db.Context.PayoutItems.FirstAsync(i => i.Id == first.ItemId);
+            firstItem.Note = new string('x', PayoutItem.NoteMaxLength);
+            await _db.Context.SaveChangesAsync();
             var rejected = await payouts.DecideApprovalAsync(first.ItemId, reviewer.Id,
                 new DecidePayoutApprovalRequest { Decision = PayoutReviewDecision.Rejected, Note = "Class didn't happen" });
             Assert.Equal(0m, rejected.Amount);
             Assert.Equal(PayoutReviewDecision.Rejected, rejected.Decision);
             Assert.Equal(450m, rejected.FullAmount);
+            Assert.True(rejected.Note!.Length <= PayoutItem.NoteMaxLength);
+            Assert.Contains("Class didn't happen", rejected.Note);
 
             var second = await FlagAClassAsync();
             var full = await payouts.DecideApprovalAsync(second.ItemId, reviewer.Id,
