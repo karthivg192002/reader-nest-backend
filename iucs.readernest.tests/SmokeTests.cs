@@ -9696,8 +9696,9 @@ namespace iucs.readernest.tests
 
             var service = CreatePayoutService();
             var reason = new string('x', 500);
-            await service.AdjustItemAsync(payout.Id, item.Id,
+            var corrected = await service.AdjustItemAsync(payout.Id, item.Id,
                 new AdjustPayoutItemRequest { NewAmount = 0m, Reason = reason });
+            Assert.True(Assert.Single(corrected.Items).Note!.Length <= PayoutItem.NoteMaxLength);
             Assert.Equal(reason, Assert.Single(await service.GetHistoryAsync(payout.Id)).Reason);
 
             // Reproduce a row already corrupted by the legacy background repricer: its audit
@@ -9706,7 +9707,7 @@ namespace iucs.readernest.tests
             var legacyItem = await _db.Context.PayoutItems.FirstAsync(i => i.Id == item.Id);
             legacyItem.AmountBeforeReview = null;
             legacyItem.Amount = 150m;
-            legacyItem.Note += " (re-priced at the batch's per-class payout, set after this class was completed)";
+            legacyItem.Note = "Adjusted from 150.00 to 0.00: Coordinator class (re-priced at the batch's per-class payout, set after this class was completed)";
             var legacyPayout = await _db.Context.Payouts.FirstAsync(p => p.Id == payout.Id);
             legacyPayout.TotalAmount = 150m;
             await _db.Context.SaveChangesAsync();
