@@ -13,6 +13,8 @@ using iucs.readernest.domain.Enums;
 using iucs.readernest.domain.Repository;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using System.Globalization;
+using System.Text.RegularExpressions;
 
 namespace iucs.readernest.application.Services
 {
@@ -1127,6 +1129,40 @@ namespace iucs.readernest.application.Services
         private async Task<bool> RepriceZeroBatchEarningsAsync(
             Guid? teacherProfileId, int? year, int? month, CancellationToken cancellationToken)
         {
+            // Repair rows damaged by the old repricer before AmountBeforeReview was used as the
+            // durable manual-edit marker. The note is the only surviving audit evidence on those
+            // rows: it records a latest manual adjustment to zero followed by an automatic
+            // re-price. Never infer from a generic zero or from an older adjustment in the note.
+            var legacyRepricedItems = await _unitOfWork.Repository<PayoutItem>().TrackedQuery()
+                .Include(i => i.Payout)
+                .Where(i => i.Type == PayoutItemType.SessionEarning
+                    && i.Amount != 0m
+                    && i.AmountBeforeReview == null
+                    && i.ReviewDecision == null
+                    && i.Payout.Status == PayoutStatus.Pending
+                    && (teacherProfileId == null || i.Payout.TeacherProfileId == teacherProfileId)
+                    && (year == null || i.Payout.PeriodYear == year)
+                    && (month == null || i.Payout.PeriodMonth == month)
+                    && i.Note != null
+                    && i.Note.Contains("Adjusted from")
+                    && i.Note.Contains("re-priced at"))
+                .ToListAsync(cancellationToken);
+
+            var changed = false;
+            foreach (var item in legacyRepricedItems)
+            {
+                if (LatestManualAmountFromNote(item.Note!) != 0m)
+                {
+                    continue;
+                }
+
+                var overwrittenAmount = item.Amount;
+                item.AmountBeforeReview = overwrittenAmount;
+                item.Amount = 0m;
+                item.Payout.TotalAmount -= overwrittenAmount;
+                changed = true;
+            }
+
             var items = await _unitOfWork.Repository<PayoutItem>().TrackedQuery()
                 .Include(i => i.Payout)
                 .Include(i => i.ClassSession).ThenInclude(cs => cs!.Batch)
@@ -1142,7 +1178,7 @@ namespace iucs.readernest.application.Services
                     && i.ClassSession != null)
                 .ToListAsync(cancellationToken);
 
-            if (items.Count == 0)
+            if (items.Count == 0 && !changed)
             {
                 return false;
             }
@@ -1150,11 +1186,12 @@ namespace iucs.readernest.application.Services
             // Per-minute rate cards, for zero items whose batch has no flat payout: the same
             // "teacher's own rate wins, else the centre default, effective on the session date"
             // lookup AccrueForSessionAsync uses.
-            var rates = await _unitOfWork.Repository<PayoutRate>().Query()
-                .Where(r => r.IsActive)
-                .ToListAsync(cancellationToken);
+            var rates = items.Count == 0
+                ? new List<PayoutRate>()
+                : await _unitOfWork.Repository<PayoutRate>().Query()
+                    .Where(r => r.IsActive)
+                    .ToListAsync(cancellationToken);
 
-            var changed = false;
             foreach (var item in items)
             {
                 var session = item.ClassSession!;
@@ -1202,6 +1239,26 @@ namespace iucs.readernest.application.Services
                 await _unitOfWork.SaveChangesAsync(cancellationToken);
             }
             return changed;
+        }
+
+        private static decimal? LatestManualAmountFromNote(string note)
+        {
+            var matches = Regex.Matches(
+                note,
+                @"Adjusted from\s+-?\d+(?:\.\d+)?\s+to\s+(-?\d+(?:\.\d+)?)",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            if (matches.Count == 0)
+            {
+                return null;
+            }
+
+            return decimal.TryParse(
+                matches[^1].Groups[1].Value,
+                NumberStyles.Number,
+                CultureInfo.InvariantCulture,
+                out var amount)
+                ? amount
+                : null;
         }
 
         private IQueryable<Payout> BaseQuery()
