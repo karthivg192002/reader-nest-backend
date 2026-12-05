@@ -126,7 +126,8 @@ namespace iucs.readernest.application.Services
             Guid? teacherProfileId,
             CancellationToken cancellationToken = default)
         {
-            await RepriceZeroBatchEarningsAsync(teacherProfileId, cancellationToken);
+            await _unitOfWork.ExecuteInSerializableTransactionAsync(
+                ct => RepriceZeroBatchEarningsAsync(teacherProfileId, year, month, ct), cancellationToken);
 
             IQueryable<Payout> query = BaseQuery();
 
@@ -173,7 +174,8 @@ namespace iucs.readernest.application.Services
             var periodYear = year ?? now.Year;
             var periodMonth = month ?? now.Month;
 
-            await RepriceZeroBatchEarningsAsync(teacher.Id, cancellationToken);
+            await _unitOfWork.ExecuteInSerializableTransactionAsync(
+                ct => RepriceZeroBatchEarningsAsync(teacher.Id, periodYear, periodMonth, ct), cancellationToken);
 
             var payout = await BaseQuery().FirstOrDefaultAsync(
                 p => p.TeacherProfileId == teacher.Id && p.PeriodYear == periodYear && p.PeriodMonth == periodMonth,
@@ -212,6 +214,17 @@ namespace iucs.readernest.application.Services
                 Status = payout.Status,
                 TotalAmount = payout.TotalAmount,
                 Batches = batches,
+                Adjustments = payout.Items
+                    .Where(i => i.Type != PayoutItemType.SessionEarning)
+                    .OrderBy(i => i.CreatedAtUtc)
+                    .Select(i => new TeacherEarningsAdjustmentDto
+                    {
+                        Id = i.Id,
+                        Type = i.Type,
+                        Note = i.Note,
+                        Amount = i.Amount,
+                    })
+                    .ToList(),
             };
         }
 
@@ -733,7 +746,15 @@ namespace iucs.readernest.application.Services
             }).ToList();
         }
 
-        public async Task<PayoutDto> AdjustItemAsync(
+        public Task<PayoutDto> AdjustItemAsync(
+            Guid payoutId,
+            Guid itemId,
+            AdjustPayoutItemRequest request,
+            CancellationToken cancellationToken = default) =>
+            _unitOfWork.ExecuteInSerializableTransactionAsync(
+                ct => AdjustItemCoreAsync(payoutId, itemId, request, ct), cancellationToken);
+
+        private async Task<PayoutDto> AdjustItemCoreAsync(
             Guid payoutId,
             Guid itemId,
             AdjustPayoutItemRequest request,
@@ -760,7 +781,18 @@ namespace iucs.readernest.application.Services
             // Kept so the statement can always show what the line was first calculated at.
             item.AmountBeforeReview ??= item.Amount;
             var adjustmentNote = $"Adjusted from {item.Amount:0.00} to {request.NewAmount:0.00}: {reason}";
-            item.Note = string.IsNullOrEmpty(item.Note) ? adjustmentNote : $"{item.Note} ({adjustmentNote})";
+            var combinedNote = string.IsNullOrEmpty(item.Note) ? adjustmentNote : $"{item.Note} ({adjustmentNote})";
+            // PayoutChange keeps the full reason and amounts independently of the statement note.
+            if (combinedNote.Length > PayoutItem.NoteMaxLength)
+            {
+                var length = Math.Min(adjustmentNote.Length, PayoutItem.NoteMaxLength);
+                if (char.IsHighSurrogate(adjustmentNote[length - 1]))
+                {
+                    length--;
+                }
+                combinedNote = adjustmentNote[..length];
+            }
+            item.Note = combinedNote;
             // Adjusting a flagged item from the payout statement is the same decision as
             // making it on Payout Approvals — record it so it shows there as decided.
             if (item.RequiresReview)
@@ -1070,22 +1102,27 @@ namespace iucs.readernest.application.Services
         /// payouts and only untouched SessionEarning items at exactly 0 (a reviewer's decision, or a
         /// finalized/paid payout, is never overridden); idempotent, so safe to run on every read.
         /// </summary>
-        private async Task RepriceZeroBatchEarningsAsync(Guid? teacherProfileId, CancellationToken cancellationToken)
+        private async Task<bool> RepriceZeroBatchEarningsAsync(
+            Guid? teacherProfileId, int? year, int? month, CancellationToken cancellationToken)
         {
             var items = await _unitOfWork.Repository<PayoutItem>().TrackedQuery()
                 .Include(i => i.Payout)
                 .Include(i => i.ClassSession).ThenInclude(cs => cs!.Batch)
                 .Where(i => i.Type == PayoutItemType.SessionEarning
                     && i.Amount == 0m
+                    // Manual edits record the original amount even when no approval was required.
+                    && i.AmountBeforeReview == null
                     && i.ReviewDecision == null
                     && i.Payout.Status == PayoutStatus.Pending
                     && (teacherProfileId == null || i.Payout.TeacherProfileId == teacherProfileId)
+                    && (year == null || i.Payout.PeriodYear == year)
+                    && (month == null || i.Payout.PeriodMonth == month)
                     && i.ClassSession != null)
                 .ToListAsync(cancellationToken);
 
             if (items.Count == 0)
             {
-                return;
+                return false;
             }
 
             // Per-minute rate cards, for zero items whose batch has no flat payout: the same
@@ -1127,9 +1164,13 @@ namespace iucs.readernest.application.Services
                 }
 
                 item.Amount = newAmount;
-                item.Note = string.IsNullOrEmpty(item.Note)
+                var note = string.IsNullOrEmpty(item.Note)
                     ? $"Re-priced at {source}, set after this class was completed."
                     : $"{item.Note} (re-priced at {source}, set after this class was completed)";
+                if (note.Length <= PayoutItem.NoteMaxLength)
+                {
+                    item.Note = note;
+                }
                 item.Payout.TotalAmount += newAmount;
                 changed = true;
             }
@@ -1138,6 +1179,7 @@ namespace iucs.readernest.application.Services
             {
                 await _unitOfWork.SaveChangesAsync(cancellationToken);
             }
+            return changed;
         }
 
         private IQueryable<Payout> BaseQuery()

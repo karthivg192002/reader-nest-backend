@@ -9656,6 +9656,9 @@ namespace iucs.readernest.tests
             // The admin only now enters the batch's per-class payout.
             var trackedBatch = await _db.Context.Batches.FirstAsync(b => b.Id == batch.Id);
             trackedBatch.TeacherPayoutPerClass = 150m;
+            var item = await _db.Context.PayoutItems.FirstAsync(i => i.ClassSessionId == session.Id);
+            var originalNote = new string('x', PayoutItem.NoteMaxLength);
+            item.Note = originalNote;
             await _db.Context.SaveChangesAsync();
 
             var summary = await CreatePayoutService().GetMyEarningsSummaryAsync(teacherUser.Id, session.ScheduledStartAtUtc.Year, session.ScheduledStartAtUtc.Month);
@@ -9664,10 +9667,50 @@ namespace iucs.readernest.tests
             Assert.Equal(1, row.ClassesTaken);
             Assert.Equal(150m, row.TotalEarned);
             Assert.Equal(150m, summary.TotalAmount);
+            Assert.Equal(originalNote, item.Note);
 
             // Idempotent: reading again must not price it twice.
             var again = await CreatePayoutService().GetMyEarningsSummaryAsync(teacherUser.Id, session.ScheduledStartAtUtc.Year, session.ScheduledStartAtUtc.Month);
             Assert.Equal(150m, again.TotalAmount);
+        }
+
+        [Fact]
+        public async Task TeacherEarnings_KeepsManualZeroAndShowsDemoAddition()
+        {
+            var (batch, _, session) = await SeedBatchWithSessionAsync(totalSessions: 1);
+            var teacher = (await _db.Context.TeacherProfiles.FindAsync(session.TeacherProfileId))!;
+            batch.TeacherPayoutPerClass = 150m;
+            await _db.Context.SaveChangesAsync();
+            await SeedFullTeacherAttendanceAsync(session);
+            await CreateSessionService().CompleteAsync(session.Id, WithReviewReason());
+
+            var payout = await _db.Context.Payouts.AsNoTracking().SingleAsync();
+            var item = await _db.Context.PayoutItems.AsNoTracking().SingleAsync();
+            Assert.False(item.RequiresReview);
+            Assert.Equal(150m, item.Amount);
+
+            var service = CreatePayoutService();
+            var reason = new string('x', 500);
+            await service.AdjustItemAsync(payout.Id, item.Id,
+                new AdjustPayoutItemRequest { NewAmount = 0m, Reason = reason });
+            Assert.Equal(reason, Assert.Single(await service.GetHistoryAsync(payout.Id)).Reason);
+            await service.AddItemAsync(payout.Id,
+                new AddPayoutItemRequest { Amount = 500m, Reason = "Demo payout" });
+
+            var listed = Assert.Single(await service.ListAsync(payout.PeriodYear, payout.PeriodMonth, teacher.Id));
+            Assert.Equal(500m, listed.TotalAmount);
+            var adjusted = Assert.Single(listed.Items, i => i.Id == item.Id);
+            Assert.Equal(0m, adjusted.Amount);
+            Assert.Equal(150m, adjusted.OriginalAmount);
+            Assert.True(adjusted.Note!.Length <= PayoutItem.NoteMaxLength);
+
+            var summary = await service.GetMyEarningsSummaryAsync(teacher.UserId, payout.PeriodYear, payout.PeriodMonth);
+            Assert.Equal(500m, summary.TotalAmount);
+            Assert.Equal(0m, Assert.Single(summary.Batches).TotalEarned);
+            var addition = Assert.Single(summary.Adjustments);
+            Assert.Equal(PayoutItemType.Bonus, addition.Type);
+            Assert.Equal("Demo payout", addition.Note);
+            Assert.Equal(500m, addition.Amount);
         }
 
         [Fact]
