@@ -1425,25 +1425,26 @@ namespace iucs.readernest.tests
             Assert.Equal(SessionStatus.Scheduled, refreshed.Single(s => s.Id == sessions[2].Id).Status);
         }
 
-        [Fact]
-        public async Task ClassWiseLeave_FallsBackToPendingReview_WhenExceedingTheMonthlyAllowance()
+        [Theory]
+        [InlineData(1, 0)]
+        [InlineData(2, 1)]
+        public async Task ClassWiseLeave_FallsBackToPendingReview_WhenExceedingTheMonthlyAllowance(int classCount, int allowance)
         {
-            var (teacher, sessions) = await SeedTeacherWithSessionsAsync(count: 2);
+            var (teacher, sessions) = await SeedTeacherWithSessionsAsync(count: classCount);
             var ops = CreateAcademicOpsService();
 
-            await ops.SetLeaveAllowanceAsync(new SaveLeaveAllowanceRequest { TeacherProfileId = teacher.Id, MonthlyAllowance = 1 });
+            await ops.SetLeaveAllowanceAsync(new SaveLeaveAllowanceRequest { TeacherProfileId = teacher.Id, MonthlyAllowance = allowance });
             _db.Context.ChangeTracker.Clear();
 
             var leave = await ops.SubmitLeaveAsync(teacher.UserId, new SubmitLeaveRequest
             {
                 SessionIds = sessions.Select(s => s.Id).ToList(),
-                Reason = "Both of my two classes today",
+                Reason = "Urgent leave for selected classes",
             });
 
-            // 2 requested > 1 allowed -- not auto-approved, but not blocked either.
             Assert.True(leave.IsClassWise);
             Assert.Equal(LeaveStatus.Pending, leave.Status);
-            Assert.Equal(2, leave.AffectedSessionCount);
+            Assert.Equal(classCount, leave.AffectedSessionCount);
 
             _db.Context.ChangeTracker.Clear();
             var beforeApproval = await _db.Context.ClassSessions.ToListAsync();
@@ -1452,7 +1453,7 @@ namespace iucs.readernest.tests
             _db.Context.ChangeTracker.Clear();
             var reviewed = await ops.ReviewLeaveAsync(leave.Id, new ReviewLeaveRequest { Approve = true });
             Assert.Equal(LeaveStatus.Approved, reviewed.Status);
-            Assert.Equal(2, reviewed.AffectedSessionCount);
+            Assert.Equal(classCount, reviewed.AffectedSessionCount);
 
             _db.Context.ChangeTracker.Clear();
             var afterApproval = await _db.Context.ClassSessions.ToListAsync();
