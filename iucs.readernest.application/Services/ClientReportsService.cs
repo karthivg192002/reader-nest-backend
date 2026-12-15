@@ -1,0 +1,404 @@
+using System.Text.Json;
+using iucs.readernest.application.Common;
+using iucs.readernest.application.Common.Exceptions;
+using iucs.readernest.application.Dto.Reports;
+using iucs.readernest.application.Helper;
+using iucs.readernest.domain.Entities.Academics;
+using iucs.readernest.domain.Entities.Admission;
+using iucs.readernest.domain.Entities.Billing;
+using iucs.readernest.domain.Entities.Payouts;
+using iucs.readernest.domain.Entities.Sessions;
+using iucs.readernest.domain.Entities.Users;
+using iucs.readernest.domain.Enums;
+using iucs.readernest.domain.Repository;
+using Microsoft.EntityFrameworkCore;
+
+namespace iucs.readernest.application.Services
+{
+    /// <summary>
+    /// Read-only additions requested by the client: the month-end Enrolled Students sheet, a
+    /// teacher-wise demo sheet, and the teacher's own full payout breakdown. Nothing here writes
+    /// data or is called by any existing flow, so existing reports/payouts behave exactly as before.
+    /// </summary>
+    public interface IClientReportsService
+    {
+        Task<IReadOnlyList<EnrolledStudentRowDto>> GetEnrolledStudentsAsync(int year, int month, CancellationToken cancellationToken = default);
+
+        Task<TeacherDemoSheetDto> GetTeacherDemoSheetAsync(int year, int month, CancellationToken cancellationToken = default);
+
+        Task<MyPayoutBreakdownDto> GetMyPayoutBreakdownAsync(Guid teacherUserId, int? year, int? month, CancellationToken cancellationToken = default);
+    }
+
+    public class ClientReportsService : IClientReportsService
+    {
+        private readonly IUnitOfWork _unitOfWork;
+
+        public ClientReportsService(IUnitOfWork unitOfWork)
+        {
+            _unitOfWork = unitOfWork;
+        }
+
+        private static (DateTime FromUtc, DateTime ToUtc, DateTime FirstLocal) MonthRange(int year, int month)
+        {
+            if (year < 2000 || year > 2100 || month < 1 || month > 12)
+            {
+                throw new DomainValidationException("Please choose a valid month.");
+            }
+
+            var zone = TimeZoneInfo.FindSystemTimeZoneById(DateTimeDisplay.DefaultTimeZoneId);
+            var firstLocal = new DateTime(year, month, 1, 0, 0, 0, DateTimeKind.Unspecified);
+            return (TimeZoneInfo.ConvertTimeToUtc(firstLocal, zone), TimeZoneInfo.ConvertTimeToUtc(firstLocal.AddMonths(1), zone), firstLocal);
+        }
+
+        // ---------------------------------------------------------------- Enrolled students
+
+        /// <summary>
+        /// A child counts for a month when their FIRST successful payment (any invoice) fell in
+        /// that IST month -- so later installments never re-list a child. Only real children
+        /// (created when an enrollment is approved) can qualify, so unpaid / demo-only leads are
+        /// excluded, and refunded or failed transactions are ignored.
+        /// </summary>
+        public async Task<IReadOnlyList<EnrolledStudentRowDto>> GetEnrolledStudentsAsync(
+            int year, int month, CancellationToken cancellationToken = default)
+        {
+            var (fromUtc, toUtc, _) = MonthRange(year, month);
+
+            var invoices = await _unitOfWork.Repository<Invoice>().Query()
+                .Where(i => i.Status != InvoiceStatus.Cancelled && i.AmountPaid > 0)
+                .Select(i => new
+                {
+                    i.Id,
+                    i.ChildId,
+                    i.PaidAtUtc,
+                    i.Status,
+                    SuccessPaidAt = i.Transactions
+                        .Where(t => t.Status == TransactionStatus.Success && t.PaidAtUtc != null)
+                        .Min(t => t.PaidAtUtc),
+                })
+                .ToListAsync(cancellationToken);
+
+            // Family-level invoices (paid before the child existed) are linked through the lead.
+            var unlinkedIds = invoices.Where(i => i.ChildId == null).Select(i => i.Id).ToList();
+            var viaBooking = unlinkedIds.Count == 0
+                ? new Dictionary<Guid, Guid>()
+                : (await _unitOfWork.Repository<EnrollmentForm>().Query()
+                    .Where(f => f.ChildId != null && f.DemoBookingId != null && f.DemoBooking!.InvoiceId != null
+                        && unlinkedIds.Contains(f.DemoBooking.InvoiceId!.Value))
+                    .Select(f => new { InvoiceId = f.DemoBooking!.InvoiceId!.Value, ChildId = f.ChildId!.Value })
+                    .ToListAsync(cancellationToken))
+                    .GroupBy(x => x.InvoiceId)
+                    .ToDictionary(g => g.Key, g => g.First().ChildId);
+
+            var firstPaidByChild = new Dictionary<Guid, DateTime>();
+            foreach (var inv in invoices)
+            {
+                var paidAt = inv.SuccessPaidAt ?? (inv.Status == InvoiceStatus.Paid ? inv.PaidAtUtc : null);
+                if (paidAt is null)
+                {
+                    continue;
+                }
+
+                Guid? childId = inv.ChildId ?? (viaBooking.TryGetValue(inv.Id, out var c) ? c : null);
+                if (childId is null)
+                {
+                    continue;
+                }
+
+                if (!firstPaidByChild.TryGetValue(childId.Value, out var existing) || paidAt.Value < existing)
+                {
+                    firstPaidByChild[childId.Value] = paidAt.Value;
+                }
+            }
+
+            var childIds = firstPaidByChild.Where(kv => kv.Value >= fromUtc && kv.Value < toUtc).Select(kv => kv.Key).ToList();
+            if (childIds.Count == 0)
+            {
+                return [];
+            }
+
+            var children = await _unitOfWork.Repository<Child>().Query()
+                .Where(c => childIds.Contains(c.Id))
+                .Select(c => new
+                {
+                    c.Id,
+                    c.FirstName,
+                    c.LastName,
+                    c.DateOfBirth,
+                    c.ParentProfileId,
+                    Email = c.ParentProfile.User.Email,
+                    Phone = c.ParentProfile.User.Phone,
+                    c.ParentProfile.Address,
+                })
+                .ToListAsync(cancellationToken);
+
+            var forms = (await _unitOfWork.Repository<EnrollmentForm>().Query()
+                .Where(f => f.ChildId != null && childIds.Contains(f.ChildId.Value) && f.Status == EnrollmentFormStatus.Approved)
+                .OrderByDescending(f => f.CreatedAtUtc)
+                .Select(f => new { ChildId = f.ChildId!.Value, f.FormDataJson, BookingPhone = f.DemoBooking != null ? f.DemoBooking.ParentPhone : null, BookingAge = f.DemoBooking != null ? f.DemoBooking.ChildAge : null })
+                .ToListAsync(cancellationToken))
+                .GroupBy(f => f.ChildId)
+                .ToDictionary(g => g.Key, g => g.First());
+
+            var endOfMonth = DateOnly.FromDateTime(toUtc.AddDays(-1));
+            return children
+                .Select(c =>
+                {
+                    forms.TryGetValue(c.Id, out var form);
+                    var json = form?.FormDataJson;
+                    // A date of birth entered wrongly (e.g. this year) gives an age of 0-1; prefer
+                    // any other recorded age over printing an implausible one.
+                    int? Plausible(int? a) => a is >= 2 and <= 25 ? a : null;
+                    int? FromDob(string? text) => DateOnly.TryParse(text, out var d) ? Plausible(AgeOn(d, endOfMonth)) : null;
+                    var age = (c.DateOfBirth is { } dob ? Plausible(AgeOn(dob, endOfMonth)) : null)
+                        ?? Plausible(form?.BookingAge)
+                        ?? FromDob(JsonString(json, "childDateOfBirth"))
+                        ?? FromDob(JsonString(json, "dob"));
+                    return new EnrolledStudentRowDto
+                    {
+                        Age = age,
+                        ChildName = $"{c.FirstName} {c.LastName}".Trim(),
+                        Email = ParentLogin.IsDeliverable(c.Email) ? c.Email : "",
+                        Phone = FirstNonEmpty(c.Phone, form?.BookingPhone, JsonString(json, "parentPhone")),
+                        City = ResolveCity(json, c.Address),
+                    };
+                })
+                .OrderBy(r => r.ChildName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        private static int AgeOn(DateOnly dob, DateOnly on)
+        {
+            var age = on.Year - dob.Year;
+            if (on < dob.AddYears(age))
+            {
+                age--;
+            }
+            return Math.Max(age, 0);
+        }
+
+        private static string FirstNonEmpty(params string?[] values) =>
+            values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim() ?? "";
+
+        private static string? JsonString(string? json, string key)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                return null;
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var p in doc.RootElement.EnumerateObject())
+                    {
+                        if (string.Equals(p.Name, key, StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String)
+                        {
+                            return p.Value.GetString();
+                        }
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// The enrollment form has only a free-text home address (street, city, PIN), so the city
+        /// is read from an explicit "city" answer when present, else taken from that address:
+        /// PIN-code parts are dropped, then the part before the last one (the state) -- or the
+        /// last part when the address has only two. Blank when no address was given.
+        /// </summary>
+        private static string ResolveCity(string? formJson, string? profileAddress)
+        {
+            var city = JsonString(formJson, "city");
+            if (!string.IsNullOrWhiteSpace(city))
+            {
+                return city.Trim();
+            }
+
+            var address = FirstNonEmpty(JsonString(formJson, "address"), profileAddress);
+            if (address.Length == 0)
+            {
+                return "";
+            }
+
+            var parts = address.Split(new[] { ',', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(p => new string(p.Where(ch => !char.IsDigit(ch)).ToArray()).Trim(' ', '-', '.'))
+                .Where(p => p.Length > 1)
+                .ToList();
+            return parts.Count switch
+            {
+                0 => "",
+                1 => parts[0],
+                2 => parts[1],
+                _ => parts[^2],
+            };
+        }
+
+        // ---------------------------------------------------------------- Teacher-wise demos
+
+        public async Task<TeacherDemoSheetDto> GetTeacherDemoSheetAsync(
+            int year, int month, CancellationToken cancellationToken = default)
+        {
+            var (fromUtc, toUtc, firstLocal) = MonthRange(year, month);
+            var zone = TimeZoneInfo.FindSystemTimeZoneById(DateTimeDisplay.DefaultTimeZoneId);
+
+            // Counted from the sessions themselves (not from bookings), once per session, so demos
+            // with no booking, or shared between bookings, are neither lost nor double-counted.
+            var sessions = await _unitOfWork.Repository<ClassSession>().Query()
+                .Where(s => s.Type == SessionType.Demo
+                    && s.ScheduledStartAtUtc >= fromUtc && s.ScheduledStartAtUtc < toUtc)
+                .Select(s => new
+                {
+                    s.Id,
+                    s.ScheduledStartAtUtc,
+                    s.Status,
+                    Teacher = s.TeacherProfile.User.FirstName + " " + s.TeacherProfile.User.LastName,
+                })
+                .OrderBy(s => s.ScheduledStartAtUtc)
+                .ToListAsync(cancellationToken);
+
+            var ids = sessions.Select(s => s.Id).ToList();
+            var students = (await _unitOfWork.Repository<DemoBooking>().Query()
+                .Where(b => b.ClassSessionId != null && ids.Contains(b.ClassSessionId.Value))
+                .Select(b => new { SessionId = b.ClassSessionId!.Value, b.ChildName })
+                .ToListAsync(cancellationToken))
+                .GroupBy(b => b.SessionId)
+                .ToDictionary(g => g.Key, g => string.Join(", ", g.Select(x => x.ChildName).Distinct()));
+
+            var recorded = (await _unitOfWork.Repository<SessionRecording>().Query()
+                .Where(r => ids.Contains(r.ClassSessionId))
+                .Select(r => new { r.ClassSessionId, r.DurationSeconds })
+                .ToListAsync(cancellationToken))
+                .GroupBy(r => r.ClassSessionId)
+                .ToDictionary(g => g.Key, g => (int)Math.Round(g.Sum(r => r.DurationSeconds ?? 0) / 60.0));
+            bool Missed(SessionStatus st) => st is SessionStatus.TeacherNoShow or SessionStatus.StudentNoShow or SessionStatus.Cancelled;
+
+            static string Label(SessionStatus s) => s switch
+            {
+                SessionStatus.Completed => "Conducted",
+                SessionStatus.TeacherNoShow => "Teacher no-show",
+                SessionStatus.StudentNoShow => "Student no-show",
+                SessionStatus.Cancelled => "Cancelled",
+                SessionStatus.Rescheduled => "Rescheduled",
+                SessionStatus.Scheduled or SessionStatus.CarriedForward => "Scheduled (not held yet)",
+                SessionStatus.InProgress => "In progress",
+                _ => s.ToString(),
+            };
+
+            var details = sessions.Select(s => new TeacherDemoDetailRowDto
+            {
+                TeacherName = s.Teacher.Trim(),
+                DateTimeLabel = TimeZoneInfo.ConvertTimeFromUtc(s.ScheduledStartAtUtc, zone).ToString("dd MMM yyyy, h:mm tt"),
+                StudentName = students.TryGetValue(s.Id, out var n) ? n : "—",
+                Status = Label(s.Status),
+                RecordedMinutes = recorded.TryGetValue(s.Id, out var rm) ? rm : 0,
+            }).ToList();
+
+            var summary = sessions.GroupBy(s => s.Teacher.Trim())
+                .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(g => new TeacherDemoSummaryRowDto
+                {
+                    TeacherName = g.Key,
+                    TotalScheduled = g.Count(),
+                    Conducted = g.Count(s => s.Status == SessionStatus.Completed),
+                    TeacherNoShow = g.Count(s => s.Status == SessionStatus.TeacherNoShow),
+                    StudentNoShow = g.Count(s => s.Status == SessionStatus.StudentNoShow),
+                    CancelledOrRescheduled = g.Count(s => s.Status is SessionStatus.Cancelled or SessionStatus.Rescheduled),
+                    Other = g.Count(s => s.Status is SessionStatus.Scheduled or SessionStatus.CarriedForward or SessionStatus.InProgress),
+                    MarkedMissedButRecorded = g.Count(s => Missed(s.Status) && recorded.TryGetValue(s.Id, out var rm2) && rm2 > 0),
+                })
+                .ToList();
+
+            return new TeacherDemoSheetDto { MonthLabel = firstLocal.ToString("MMMM yyyy"), Summary = summary, Details = details };
+        }
+
+        // ---------------------------------------------------------------- Teacher payout breakdown
+
+        public async Task<MyPayoutBreakdownDto> GetMyPayoutBreakdownAsync(
+            Guid teacherUserId, int? year, int? month, CancellationToken cancellationToken = default)
+        {
+            var teacher = await _unitOfWork.Repository<TeacherProfile>()
+                .FirstOrDefaultAsync(t => t.UserId == teacherUserId, cancellationToken)
+                ?? throw new NotFoundException("No teacher profile is linked to the current account.");
+
+            var now = DateTime.UtcNow;
+            var y = year ?? now.Year;
+            var m = month ?? now.Month;
+
+            // Strictly this teacher's own payout -- the id comes from their profile, never from the caller.
+            var payout = await _unitOfWork.Repository<Payout>().Query()
+                .Include(p => p.Items).ThenInclude(i => i.ClassSession).ThenInclude(cs => cs!.Batch)
+                .FirstOrDefaultAsync(p => p.TeacherProfileId == teacher.Id && p.PeriodYear == y && p.PeriodMonth == m, cancellationToken);
+
+            if (payout is null)
+            {
+                return new MyPayoutBreakdownDto { PeriodYear = y, PeriodMonth = m };
+            }
+
+            var lines = payout.Items.OrderBy(i => i.ClassSession?.ScheduledStartAtUtc ?? i.CreatedAtUtc).Select(i =>
+            {
+                var hasClass = i.ClassSessionId != null;
+                var (label, kind) = i.Type switch
+                {
+                    PayoutItemType.SessionEarning => ("Class earning", i.Amount > 0 ? "Earning" : "NotPaid"),
+                    PayoutItemType.StudentNoShowWaiting => ("Waiting pay (student no-show)", "Addition"),
+                    PayoutItemType.TeacherNoShowDeduction => ("Teacher no-show deduction", "Deduction"),
+                    _ => (i.Amount < 0 ? "Deduction" : "Addition", i.Amount < 0 ? "Deduction" : "Addition"),
+                };
+                var original = i.AmountBeforeReview is { } o && o != i.Amount ? o : (decimal?)null;
+                return new MyPayoutLineDto
+                {
+                    Id = i.Id,
+                    Date = i.ClassSession?.ScheduledStartAtUtc ?? (hasClass ? null : i.CreatedAtUtc),
+                    ClassName = i.ClassSession?.Batch?.Name ?? (i.ClassSession?.Type == SessionType.Demo ? "Demo class" : hasClass ? "Class session" : ""),
+                    Label = label,
+                    Kind = kind,
+                    Amount = i.Amount,
+                    OriginalAmount = original,
+                    Reason = i.Note ?? "",
+                };
+            }).ToList();
+
+            var sessionItems = payout.Items.Where(i => i.ClassSessionId != null && i.Type is
+                PayoutItemType.SessionEarning or PayoutItemType.StudentNoShowWaiting or PayoutItemType.TeacherNoShowDeduction).ToList();
+            var payable = sessionItems.Where(i => i.Type != PayoutItemType.TeacherNoShowDeduction && i.Amount > 0)
+                .Select(i => i.ClassSessionId).Distinct().Count();
+            var total = sessionItems.Select(i => i.ClassSessionId).Distinct().Count();
+
+            var changes = await _unitOfWork.Repository<PayoutChange>().Query()
+                .Where(c => c.PayoutId == payout.Id)
+                .OrderByDescending(c => c.CreatedAtUtc)
+                .Select(c => new MyPayoutChangeDto
+                {
+                    Description = c.Description,
+                    Reason = c.Reason,
+                    AmountBefore = c.AmountBefore,
+                    AmountAfter = c.AmountAfter,
+                    ChangedAtUtc = c.CreatedAtUtc,
+                })
+                .ToListAsync(cancellationToken);
+
+            return new MyPayoutBreakdownDto
+            {
+                PeriodYear = y,
+                PeriodMonth = m,
+                Status = payout.Status.ToString(),
+                TotalSessions = total,
+                PayableSessions = payable,
+                UnpaidSessions = total - payable,
+                ClassEarnings = payout.Items.Where(i => i.Type == PayoutItemType.SessionEarning).Sum(i => i.Amount),
+                TotalAdditions = payout.Items.Where(i => i.Type != PayoutItemType.SessionEarning && i.Amount > 0).Sum(i => i.Amount),
+                TotalDeductions = payout.Items.Where(i => i.Type != PayoutItemType.SessionEarning && i.Amount < 0).Sum(i => -i.Amount),
+                FinalAmount = payout.TotalAmount,
+                Lines = lines,
+                Changes = changes,
+            };
+        }
+    }
+}

@@ -54,6 +54,7 @@ namespace iucs.readernest.application
             services.AddScoped<IUserDeletionService, UserDeletionService>();
             services.AddScoped<IParentPortalService, ParentPortalService>();
             services.AddScoped<IReportsService, ReportsService>();
+            services.AddScoped<IClientReportsService, ClientReportsService>();
             services.AddScoped<ISettingsService, SettingsService>();
             services.AddScoped<IMenuService, MenuService>();
             services.AddScoped<IRoleService, RoleService>();
