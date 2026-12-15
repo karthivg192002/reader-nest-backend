@@ -43,6 +43,33 @@ namespace iucs.readernest.api.Services
     {
         private static readonly TimeSpan Interval = TimeSpan.FromMinutes(10);
 
+        /// <summary>How long after a demo's scheduled end to wait before deciding its teacher never came: a demo run in the teacher's personal room leaves no join record, and its recording is only registered once the class has ended.</summary>
+        public static readonly TimeSpan DemoRecordingSettle = TimeSpan.FromMinutes(30);
+
+        /// <summary>Recorded minutes needed to treat a demo as held (rules out a few seconds of test recording).</summary>
+        public const int MinHeldRecordingSeconds = 5 * 60;
+
+        public enum AbsentTeacherDemoOutcome { MarkNoShow, Wait, CompleteAsHeld }
+
+        /// <summary>
+        /// What to do with a demo (no batch) whose teacher has no join record. Unchanged for every
+        /// other class. A demo with a real recording was held, so it is completed (through the
+        /// normal completion path, which sends it to payout approval because no attendance was
+        /// captured) instead of being marked a teacher no-show; otherwise the no-show is marked
+        /// exactly as before, just not before the recording could have appeared.
+        /// </summary>
+        public static AbsentTeacherDemoOutcome DecideAbsentTeacherDemo(DateTime nowUtc, DateTime scheduledEndAtUtc, int recordedSeconds)
+        {
+            if (recordedSeconds >= MinHeldRecordingSeconds)
+            {
+                return AbsentTeacherDemoOutcome.CompleteAsHeld;
+            }
+
+            return nowUtc < scheduledEndAtUtc + DemoRecordingSettle
+                ? AbsentTeacherDemoOutcome.Wait
+                : AbsentTeacherDemoOutcome.MarkNoShow;
+        }
+
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly ILogger<NoShowDetectionBackgroundService> _logger;
 
@@ -151,8 +178,19 @@ namespace iucs.readernest.api.Services
                     .Where(b => b.ClassSessionId != null && demoBatchlessIds.Contains(b.ClassSessionId.Value))
                     .ToDictionaryAsync(b => b.ClassSessionId!.Value, cancellationToken);
 
+            // Recorded seconds per demo -- only demos need it (see DecideAbsentTeacherDemo).
+            var recordedSecondsBySessionId = demoBatchlessIds.Count == 0
+                ? new Dictionary<Guid, int>()
+                : (await unitOfWork.Repository<SessionRecording>().Query()
+                    .Where(r => demoBatchlessIds.Contains(r.ClassSessionId))
+                    .Select(r => new { r.ClassSessionId, r.DurationSeconds })
+                    .ToListAsync(cancellationToken))
+                    .GroupBy(r => r.ClassSessionId)
+                    .ToDictionary(g => g.Key, g => g.Sum(r => r.DurationSeconds ?? 0));
+
             var teacherNoShows = 0;
             var studentNoShows = 0;
+            var demosHeld = 0;
             foreach (var session in candidates)
             {
                 // Isolated per session: one bad record (e.g. a race with a human marking the
@@ -163,6 +201,23 @@ namespace iucs.readernest.api.Services
                     var teacherPresent = teacherPresentSessionIds.Contains(session.Id);
                     if (!teacherPresent)
                     {
+                        if (!session.BatchId.HasValue)
+                        {
+                            var outcome = DecideAbsentTeacherDemo(
+                                DateTime.UtcNow, session.ScheduledEndAtUtc, recordedSecondsBySessionId.GetValueOrDefault(session.Id));
+                            if (outcome == AbsentTeacherDemoOutcome.Wait)
+                            {
+                                continue; // re-checked next cycle, once a recording could exist
+                            }
+
+                            if (outcome == AbsentTeacherDemoOutcome.CompleteAsHeld)
+                            {
+                                await sessionService.CompleteAbandonedAsync(session.Id, session.ScheduledEndAtUtc, cancellationToken);
+                                demosHeld++;
+                                continue;
+                            }
+                        }
+
                         await sessionService.MarkNoShowSystemAsync(
                             session.Id, NoShowParty.Teacher,
                             $"Auto-detected: teacher never joined within {gracePeriod.TotalMinutes:0} minutes of the scheduled start.",
@@ -218,11 +273,11 @@ namespace iucs.readernest.api.Services
                 }
             }
 
-            if (teacherNoShows > 0 || studentNoShows > 0)
+            if (teacherNoShows > 0 || studentNoShows > 0 || demosHeld > 0)
             {
                 _logger.LogInformation(
-                    "Auto no-show: {TeacherNoShows} teacher, {StudentNoShows} student, out of {Candidates} overdue session(s) checked.",
-                    teacherNoShows, studentNoShows, candidates.Count);
+                    "Auto no-show: {TeacherNoShows} teacher, {StudentNoShows} student, {DemosHeld} recorded demo(s) completed instead, out of {Candidates} overdue session(s) checked.",
+                    teacherNoShows, studentNoShows, demosHeld, candidates.Count);
             }
         }
     }
