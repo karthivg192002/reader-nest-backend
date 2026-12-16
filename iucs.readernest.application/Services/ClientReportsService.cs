@@ -336,9 +336,18 @@ namespace iucs.readernest.application.Services
                 .Include(p => p.Items).ThenInclude(i => i.ClassSession).ThenInclude(cs => cs!.Batch)
                 .FirstOrDefaultAsync(p => p.TeacherProfileId == teacher.Id && p.PeriodYear == y && p.PeriodMonth == m, cancellationToken);
 
+            var unattended = await GetUnattendedClassLinesAsync(teacher.Id, y, m, cancellationToken);
+
             if (payout is null)
             {
-                return new MyPayoutBreakdownDto { PeriodYear = y, PeriodMonth = m };
+                return new MyPayoutBreakdownDto
+                {
+                    PeriodYear = y,
+                    PeriodMonth = m,
+                    TotalSessions = unattended.Count,
+                    UnpaidSessions = unattended.Count,
+                    Lines = unattended,
+                };
             }
 
             var lines = payout.Items.OrderBy(i => i.ClassSession?.ScheduledStartAtUtc ?? i.CreatedAtUtc).Select(i =>
@@ -363,13 +372,13 @@ namespace iucs.readernest.application.Services
                     OriginalAmount = original,
                     Reason = i.Note ?? "",
                 };
-            }).ToList();
+            }).Concat(unattended).OrderBy(l => l.Date).ToList();
 
             var sessionItems = payout.Items.Where(i => i.ClassSessionId != null && i.Type is
                 PayoutItemType.SessionEarning or PayoutItemType.StudentNoShowWaiting or PayoutItemType.TeacherNoShowDeduction).ToList();
             var payable = sessionItems.Where(i => i.Type != PayoutItemType.TeacherNoShowDeduction && i.Amount > 0)
                 .Select(i => i.ClassSessionId).Distinct().Count();
-            var total = sessionItems.Select(i => i.ClassSessionId).Distinct().Count();
+            var total = sessionItems.Select(i => i.ClassSessionId).Distinct().Count() + unattended.Count;
 
             var changes = await _unitOfWork.Repository<PayoutChange>().Query()
                 .Where(c => c.PayoutId == payout.Id)
@@ -399,6 +408,39 @@ namespace iucs.readernest.application.Services
                 Lines = lines,
                 Changes = changes,
             };
+        }
+
+        /// <summary>
+        /// Batch classes the family neither joined nor cancelled: they count as Completed and earn
+        /// no payout line at all, so without these rows the teacher would see the class vanish with
+        /// no reason. Display only -- zero amount, nothing is written.
+        /// </summary>
+        private async Task<List<MyPayoutLineDto>> GetUnattendedClassLinesAsync(
+            Guid teacherProfileId, int year, int month, CancellationToken cancellationToken)
+        {
+            var (fromUtc, toUtc, _) = MonthRange(year, month);
+
+            var sessions = await _unitOfWork.Repository<ClassSession>().Query()
+                .Where(s => s.TeacherProfileId == teacherProfileId
+                    && s.BatchId != null
+                    && s.Status == SessionStatus.Completed
+                    && s.ScheduledStartAtUtc >= fromUtc && s.ScheduledStartAtUtc < toUtc
+                    && _unitOfWork.Repository<ClassSessionEventLog>().Query()
+                        .Any(e => e.ClassSessionId == s.Id && e.EventType == ClassSessionEventType.StudentNoShow)
+                    && !_unitOfWork.Repository<PayoutItem>().Query().Any(i => i.ClassSessionId == s.Id))
+                .Select(s => new { s.Id, s.ScheduledStartAtUtc, BatchName = s.Batch!.Name })
+                .ToListAsync(cancellationToken);
+
+            return sessions.OrderBy(s => s.ScheduledStartAtUtc).Select(s => new MyPayoutLineDto
+            {
+                Id = s.Id,
+                Date = s.ScheduledStartAtUtc,
+                ClassName = s.BatchName,
+                Label = "Not paid (student did not join)",
+                Kind = "NotPaid",
+                Amount = 0m,
+                Reason = "The family did not join and did not cancel before the cut-off. The class counts as completed, with no make-up class and no pay.",
+            }).ToList();
         }
     }
 }

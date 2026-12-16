@@ -2121,6 +2121,25 @@ namespace iucs.readernest.tests
         }
 
         [Fact]
+        public async Task MyPayoutBreakdown_ShowsUnattendedClass_AsNotPaid_WithAReason()
+        {
+            var (_, _, session) = await SeedBatchWithSessionAsync(totalSessions: 2);
+            _db.CurrentUser.UserId = null;
+            await CreateSessionService().MarkNoShowSystemAsync(session.Id, NoShowParty.Student, "Auto-detected.");
+            var teacher = await _db.Context.TeacherProfiles.FindAsync(session.TeacherProfileId);
+            var local = TimeZoneInfo.ConvertTimeBySystemTimeZoneId(session.ScheduledStartAtUtc, "Asia/Kolkata");
+
+            var result = await new ClientReportsService(_db.UnitOfWork)
+                .GetMyPayoutBreakdownAsync(teacher!.UserId, local.Year, local.Month);
+
+            var line = Assert.Single(result.Lines);
+            Assert.Equal("NotPaid", line.Kind);
+            Assert.Equal(0m, line.Amount);
+            Assert.NotEmpty(line.Reason);
+            Assert.Equal((1, 0, 1), (result.TotalSessions, result.PayableSessions, result.UnpaidSessions));
+        }
+
+        [Fact]
         public async Task CreateQuizQuestion_RequiresExactlyOneCorrectOption()
         {
             var service = CreateQuizQuestionService();
