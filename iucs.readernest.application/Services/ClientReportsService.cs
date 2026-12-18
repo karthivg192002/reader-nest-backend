@@ -53,10 +53,10 @@ namespace iucs.readernest.application.Services
         // ---------------------------------------------------------------- Enrolled students
 
         /// <summary>
-        /// A child counts for a month when their FIRST successful payment (any invoice) fell in
-        /// that IST month -- so later installments never re-list a child. Only real children
-        /// (created when an enrollment is approved) can qualify, so unpaid / demo-only leads are
-        /// excluded, and refunded or failed transactions are ignored.
+        /// Every student with a successful payment received in that IST month (client, Dec 2026):
+        /// new enrolments, upgrades and existing students alike, whenever their demo was. Each
+        /// student is listed once. A payment not yet linked to a child record is still listed,
+        /// from the family's account and demo booking, so no paid student is left out.
         /// </summary>
         public async Task<IReadOnlyList<EnrolledStudentRowDto>> GetEnrolledStudentsAsync(
             int year, int month, CancellationToken cancellationToken = default)
@@ -64,73 +64,47 @@ namespace iucs.readernest.application.Services
             var (fromUtc, toUtc, _) = MonthRange(year, month);
 
             var invoices = await _unitOfWork.Repository<Invoice>().Query()
-                .Where(i => i.Status != InvoiceStatus.Cancelled && i.AmountPaid > 0)
-                .Select(i => new
-                {
-                    i.Id,
-                    i.ChildId,
-                    i.PaidAtUtc,
-                    i.Status,
-                    SuccessPaidAt = i.Transactions
-                        .Where(t => t.Status == TransactionStatus.Success && t.PaidAtUtc != null)
-                        .Min(t => t.PaidAtUtc),
-                })
+                .Where(i => i.Status != InvoiceStatus.Cancelled && i.AmountPaid > 0
+                    && (i.Transactions.Any(t => t.Status == TransactionStatus.Success && t.PaidAtUtc >= fromUtc && t.PaidAtUtc < toUtc)
+                        // Paid without a gateway/manual transaction row: fall back to the invoice's own date.
+                        || (i.Status == InvoiceStatus.Paid && i.PaidAtUtc >= fromUtc && i.PaidAtUtc < toUtc
+                            && !i.Transactions.Any(t => t.Status == TransactionStatus.Success && t.PaidAtUtc != null))))
+                .Select(i => new { i.Id, i.ChildId, i.ParentProfileId })
                 .ToListAsync(cancellationToken);
-
-            // Family-level invoices (paid before the child existed) are linked through the lead.
-            var unlinkedIds = invoices.Where(i => i.ChildId == null).Select(i => i.Id).ToList();
-            var viaBooking = unlinkedIds.Count == 0
-                ? new Dictionary<Guid, Guid>()
-                : (await _unitOfWork.Repository<EnrollmentForm>().Query()
-                    .Where(f => f.ChildId != null && f.DemoBookingId != null && f.DemoBooking!.InvoiceId != null
-                        && unlinkedIds.Contains(f.DemoBooking.InvoiceId!.Value))
-                    .Select(f => new { InvoiceId = f.DemoBooking!.InvoiceId!.Value, ChildId = f.ChildId!.Value })
-                    .ToListAsync(cancellationToken))
-                    .GroupBy(x => x.InvoiceId)
-                    .ToDictionary(g => g.Key, g => g.First().ChildId);
-
-            var firstPaidByChild = new Dictionary<Guid, DateTime>();
-            foreach (var inv in invoices)
-            {
-                var paidAt = inv.SuccessPaidAt ?? (inv.Status == InvoiceStatus.Paid ? inv.PaidAtUtc : null);
-                if (paidAt is null)
-                {
-                    continue;
-                }
-
-                Guid? childId = inv.ChildId ?? (viaBooking.TryGetValue(inv.Id, out var c) ? c : null);
-                if (childId is null)
-                {
-                    continue;
-                }
-
-                if (!firstPaidByChild.TryGetValue(childId.Value, out var existing) || paidAt.Value < existing)
-                {
-                    firstPaidByChild[childId.Value] = paidAt.Value;
-                }
-            }
-
-            var childIds = firstPaidByChild.Where(kv => kv.Value >= fromUtc && kv.Value < toUtc).Select(kv => kv.Key).ToList();
-            if (childIds.Count == 0)
+            if (invoices.Count == 0)
             {
                 return [];
             }
 
-            var children = await _unitOfWork.Repository<Child>().Query()
-                .Where(c => childIds.Contains(c.Id))
-                .Select(c => new
-                {
-                    c.Id,
-                    c.FirstName,
-                    c.LastName,
-                    c.DateOfBirth,
-                    c.ParentProfileId,
-                    Email = c.ParentProfile.User.Email,
-                    Phone = c.ParentProfile.User.Phone,
-                    c.ParentProfile.Address,
-                })
-                .ToListAsync(cancellationToken);
+            var invoiceIds = invoices.Select(i => i.Id).ToList();
+            var parentIds = invoices.Select(i => i.ParentProfileId).Distinct().ToList();
 
+            var bookings = (await _unitOfWork.Repository<DemoBooking>().Query()
+                .Where(b => b.InvoiceId != null && invoiceIds.Contains(b.InvoiceId.Value))
+                .Select(b => new { b.Id, InvoiceId = b.InvoiceId!.Value, b.ChildName, b.ChildAge, b.ParentPhone })
+                .ToListAsync(cancellationToken))
+                .GroupBy(b => b.InvoiceId)
+                .ToDictionary(g => g.Key, g => g.First());
+
+            var bookingIds = bookings.Values.Select(b => b.Id).ToList();
+            var childByBooking = (await _unitOfWork.Repository<EnrollmentForm>().Query()
+                .Where(f => f.ChildId != null && f.DemoBookingId != null && bookingIds.Contains(f.DemoBookingId.Value))
+                .Select(f => new { BookingId = f.DemoBookingId!.Value, ChildId = f.ChildId!.Value })
+                .ToListAsync(cancellationToken))
+                .GroupBy(f => f.BookingId)
+                .ToDictionary(g => g.Key, g => g.First().ChildId);
+
+            var children = await _unitOfWork.Repository<Child>().Query()
+                .Where(c => parentIds.Contains(c.ParentProfileId))
+                .Select(c => new { c.Id, c.FirstName, c.LastName, c.DateOfBirth, c.ParentProfileId })
+                .ToListAsync(cancellationToken);
+            var parents = (await _unitOfWork.Repository<ParentProfile>().Query()
+                .Where(p => parentIds.Contains(p.Id))
+                .Select(p => new { p.Id, p.User.Email, p.User.Phone, p.Address })
+                .ToListAsync(cancellationToken))
+                .ToDictionary(p => p.Id);
+
+            var childIds = children.Select(c => c.Id).ToList();
             var forms = (await _unitOfWork.Repository<EnrollmentForm>().Query()
                 .Where(f => f.ChildId != null && childIds.Contains(f.ChildId.Value) && f.Status == EnrollmentFormStatus.Approved)
                 .OrderByDescending(f => f.CreatedAtUtc)
@@ -140,30 +114,63 @@ namespace iucs.readernest.application.Services
                 .ToDictionary(g => g.Key, g => g.First());
 
             var endOfMonth = DateOnly.FromDateTime(toUtc.AddDays(-1));
-            return children
-                .Select(c =>
+            // A date of birth entered wrongly (e.g. this year) gives an age of 0-1; prefer any
+            // other recorded age over printing an implausible one.
+            static int? Plausible(int? a) => a is >= 2 and <= 25 ? a : null;
+
+            var rows = new Dictionary<string, EnrolledStudentRowDto>(StringComparer.OrdinalIgnoreCase);
+            // Payments that name their child first, so an unlinked second payment from the same
+            // family is recognised as already counted.
+            var linked = invoices.Select(i => new
+            {
+                Invoice = i,
+                Booking = bookings.GetValueOrDefault(i.Id),
+                ChildId = i.ChildId
+                    ?? (bookings.TryGetValue(i.Id, out var b) && childByBooking.TryGetValue(b.Id, out var c) ? c : (Guid?)null),
+            }).OrderByDescending(x => x.ChildId.HasValue).ToList();
+            var countedParents = new HashSet<Guid>();
+
+            foreach (var item in linked)
+            {
+                var parentId = item.Invoice.ParentProfileId;
+                var family = children.Where(c => c.ParentProfileId == parentId).ToList();
+                var child = family.FirstOrDefault(c => c.Id == item.ChildId)
+                    ?? family.FirstOrDefault(c => string.Equals(c.FirstName, item.Booking?.ChildName.Split(' ')[0], StringComparison.OrdinalIgnoreCase))
+                    ?? (family.Count == 1 ? family[0] : null);
+
+                // Nothing says which child, and this family is already on the sheet.
+                if (child is null && item.Booking is null && countedParents.Contains(parentId))
                 {
-                    forms.TryGetValue(c.Id, out var form);
-                    var json = form?.FormDataJson;
-                    // A date of birth entered wrongly (e.g. this year) gives an age of 0-1; prefer
-                    // any other recorded age over printing an implausible one.
-                    int? Plausible(int? a) => a is >= 2 and <= 25 ? a : null;
-                    int? FromDob(string? text) => DateOnly.TryParse(text, out var d) ? Plausible(AgeOn(d, endOfMonth)) : null;
-                    var age = (c.DateOfBirth is { } dob ? Plausible(AgeOn(dob, endOfMonth)) : null)
+                    continue;
+                }
+
+                var parent = parents.GetValueOrDefault(parentId);
+                var form = child is null ? null : forms.GetValueOrDefault(child.Id);
+                var json = form?.FormDataJson;
+                int? FromDob(string? text) => DateOnly.TryParse(text, out var d) ? Plausible(AgeOn(d, endOfMonth)) : null;
+
+                var name = child is not null
+                    ? $"{child.FirstName} {child.LastName}".Trim()
+                    : item.Booking?.ChildName.Trim()
+                        ?? string.Join(", ", family.Select(c => $"{c.FirstName} {c.LastName}".Trim()));
+                var key = child is not null ? child.Id.ToString() : $"{parentId}|{name}";
+
+                countedParents.Add(parentId);
+                rows.TryAdd(key, new EnrolledStudentRowDto
+                {
+                    Age = (child?.DateOfBirth is { } dob ? Plausible(AgeOn(dob, endOfMonth)) : null)
                         ?? Plausible(form?.BookingAge)
+                        ?? Plausible(item.Booking?.ChildAge)
                         ?? FromDob(JsonString(json, "childDateOfBirth"))
-                        ?? FromDob(JsonString(json, "dob"));
-                    return new EnrolledStudentRowDto
-                    {
-                        Age = age,
-                        ChildName = $"{c.FirstName} {c.LastName}".Trim(),
-                        Email = ParentLogin.IsDeliverable(c.Email) ? c.Email : "",
-                        Phone = FirstNonEmpty(c.Phone, form?.BookingPhone, JsonString(json, "parentPhone")),
-                        City = ResolveCity(json, c.Address),
-                    };
-                })
-                .OrderBy(r => r.ChildName, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+                        ?? FromDob(JsonString(json, "dob")),
+                    ChildName = name,
+                    Email = parent is not null && ParentLogin.IsDeliverable(parent.Email) ? parent.Email : "",
+                    Phone = FirstNonEmpty(parent?.Phone, form?.BookingPhone, item.Booking?.ParentPhone, JsonString(json, "parentPhone")),
+                    City = ResolveCity(json, parent?.Address),
+                });
+            }
+
+            return rows.Values.OrderBy(r => r.ChildName, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
         private static int AgeOn(DateOnly dob, DateOnly on)

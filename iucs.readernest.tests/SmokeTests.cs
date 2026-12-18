@@ -2182,6 +2182,38 @@ namespace iucs.readernest.tests
         }
 
         [Fact]
+        public async Task EnrolledStudentsReport_ListsEveryoneWhoPaidInTheMonth_NotOnlyFirstPayments()
+        {
+            var (billing, invoice) = await SeedInvoiceAsync(amount: 3000);
+            var child = new Child { ParentProfileId = invoice.ParentProfileId, FirstName = "Asha", LastName = "Returning" };
+            _db.Context.Add(child);
+            await _db.Context.SaveChangesAsync();
+
+            // An existing student: first paid two months ago, and pays again this month.
+            await billing.RecordPaymentAsync(invoice.Id, new RecordPaymentRequest { Amount = 3000 });
+            var earlier = await _db.Context.PaymentTransactions.SingleAsync(t => t.InvoiceId == invoice.Id);
+            earlier.PaidAtUtc = DateTime.UtcNow.AddMonths(-2);
+            await _db.Context.SaveChangesAsync();
+            var upgrade = await billing.CreateInvoiceAsync(new CreateInvoiceRequest
+            {
+                ParentProfileId = invoice.ParentProfileId, DepartmentId = WellKnownDepartments.Phonics, Amount = 5000,
+                DueDate = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(7)),
+            });
+            await billing.RecordPaymentAsync(upgrade.Id, new RecordPaymentRequest { Amount = 5000 });
+
+            var now = TimeZoneInfo.ConvertTimeBySystemTimeZoneId(DateTime.UtcNow, "Asia/Kolkata");
+            var reports = new ClientReportsService(_db.UnitOfWork);
+
+            var row = Assert.Single(await reports.GetEnrolledStudentsAsync(now.Year, now.Month));
+            Assert.Equal("Asha Returning", row.ChildName);
+
+            // A paid family with no child record yet is still listed, not dropped.
+            _db.Context.Remove(child);
+            await _db.Context.SaveChangesAsync();
+            Assert.Single(await reports.GetEnrolledStudentsAsync(now.Year, now.Month));
+        }
+
+        [Fact]
         public async Task CreateQuizQuestion_RequiresExactlyOneCorrectOption()
         {
             var service = CreateQuizQuestionService();
