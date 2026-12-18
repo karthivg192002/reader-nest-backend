@@ -109,15 +109,7 @@ namespace iucs.readernest.application.Services
                 .Where(b => allBatchIds.Contains(b.Id) && b.Status == BatchStatus.Active)
                 .Select(b => new { b.Id, b.Course.TotalSessions })
                 .ToDictionaryAsync(b => b.Id, b => b.TotalSessions, cancellationToken);
-            // Group classes a parent cancelled their own child from in advance: recorded as Absent
-            // before the class began (attendance taken in class is recorded after it starts).
-            var cancelledInAdvance = (await _unitOfWork.Repository<SessionAttendance>().Query()
-                    .Where(a => a.ChildId != null && childIds.Contains(a.ChildId.Value)
-                        && a.Status == AttendanceStatus.Absent && a.CreatedAtUtc < a.ClassSession.ScheduledStartAtUtc)
-                    .Select(a => new { ChildId = a.ChildId!.Value, a.ClassSessionId })
-                    .ToListAsync(cancellationToken))
-                .Select(a => (a.ChildId, a.ClassSessionId))
-                .ToHashSet();
+            var cancelledInAdvance = await GetCancelledInAdvanceAsync(childIds, cancellationToken);
 
             var attendanceByChild = await _unitOfWork.Repository<SessionAttendance>().Query()
                 .Where(a => a.ChildId != null && childIds.Contains(a.ChildId.Value))
@@ -280,6 +272,9 @@ namespace iucs.readernest.application.Services
             var activeRecordings = await SessionRecordingLookup.ActiveRecordingsBySessionAsync(
                 _unitOfWork, sessions.Select(s => s.Id), cancellationToken);
 
+            var cancelledInAdvance = await GetCancelledInAdvanceAsync(
+                enrollments.Select(e => e.ChildId).Distinct().ToList(), cancellationToken);
+
             return sessions
                 .Select(s =>
                 {
@@ -290,12 +285,35 @@ namespace iucs.readernest.application.Services
                     if (s.BatchId is { } batchId && childIdsByBatch.TryGetValue(batchId, out var childIds))
                     {
                         dto.ChildIds = childIds;
+                        // A group class this family cancelled still ran for the others, but for
+                        // them it is a cancelled class, never a Completed one (client, Dec 2026).
+                        // Display only, and only once it has run: an upcoming one stays joinable.
+                        if (s.Status == SessionStatus.Completed
+                            && childIds.All(c => cancelledInAdvance.Contains((c, s.Id))))
+                        {
+                            dto.Status = SessionStatus.Cancelled;
+                            dto.CancellationReason = CancelledBy.Reason("you (Parent)", "this class is not counted as used");
+                        }
                     }
                     dto.CancellationReason = CancelledBy.ForParent(dto.CancellationReason);
                     return dto;
                 })
                 .ToList();
         }
+
+        /// <summary>
+        /// Group classes a parent cancelled their own child from in advance: recorded as Absent
+        /// before the class began (attendance taken in class is recorded after it starts).
+        /// </summary>
+        private async Task<HashSet<(Guid ChildId, Guid SessionId)>> GetCancelledInAdvanceAsync(
+            List<Guid> childIds, CancellationToken cancellationToken) =>
+            (await _unitOfWork.Repository<SessionAttendance>().Query()
+                    .Where(a => a.ChildId != null && childIds.Contains(a.ChildId.Value)
+                        && a.Status == AttendanceStatus.Absent && a.CreatedAtUtc < a.ClassSession.ScheduledStartAtUtc)
+                    .Select(a => new { ChildId = a.ChildId!.Value, a.ClassSessionId })
+                    .ToListAsync(cancellationToken))
+                .Select(a => (a.ChildId, a.ClassSessionId))
+                .ToHashSet();
 
         /// <summary>Every folder shared with this parent, including all subfolders beneath them.</summary>
         private async Task<HashSet<Guid>> GetSharedFolderIdsAsync(Guid parentProfileId, CancellationToken cancellationToken)

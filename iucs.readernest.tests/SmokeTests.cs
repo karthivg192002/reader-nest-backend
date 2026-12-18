@@ -12894,6 +12894,19 @@ namespace iucs.readernest.tests
             Assert.Equal(AttendanceStatus.Absent, absence.Status);
             Assert.NotEqual(otherChild.Id, absence.ChildId);
             Assert.Contains(_emailSender.Sent, m => m.Subject.StartsWith("Izaan A won't attend") && m.Body.Contains("Travelling"));
+
+            // Once the class has run, the cancelling family sees it as Cancelled; the other family doesn't.
+            var portal = new ParentPortalService(_db.UnitOfWork);
+            async Task<SessionStatus> StatusFor(Guid userId) =>
+                (await portal.GetScheduleAsync(userId, DateTime.UtcNow.AddDays(-30), DateTime.UtcNow.AddDays(30)))
+                    .Single(s => s.Id == session.Id).Status;
+
+            Assert.Equal(SessionStatus.Scheduled, await StatusFor(parent.Id)); // upcoming: unchanged
+
+            (await _db.Context.ClassSessions.FirstAsync(s => s.Id == session.Id)).Status = SessionStatus.Completed;
+            await _db.Context.SaveChangesAsync();
+            Assert.Equal(SessionStatus.Cancelled, await StatusFor(parent.Id));
+            Assert.Equal(SessionStatus.Completed, await StatusFor(stranger.Id));
         }
 
         /// <summary>
