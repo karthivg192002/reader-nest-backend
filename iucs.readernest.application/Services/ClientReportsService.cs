@@ -71,6 +71,25 @@ namespace iucs.readernest.application.Services
                             && !i.Transactions.Any(t => t.Status == TransactionStatus.Success && t.PaidAtUtc != null))))
                 .Select(i => new { i.Id, i.ChildId, i.ParentProfileId })
                 .ToListAsync(cancellationToken);
+
+            // A refund leaves the payment marked successful, so money returned in full is taken
+            // out here: such a family did not pay for anything.
+            var candidateIds = invoices.Select(i => i.Id).ToList();
+            var refunds = (await _unitOfWork.Repository<Refund>().Query()
+                .Where(r => r.Status == RefundStatus.Processed && candidateIds.Contains(r.PaymentTransaction.InvoiceId))
+                .Select(r => new { r.PaymentTransaction.InvoiceId, r.Amount })
+                .ToListAsync(cancellationToken))
+                .GroupBy(r => r.InvoiceId)
+                .ToDictionary(g => g.Key, g => g.Sum(r => r.Amount));
+            if (refunds.Count > 0)
+            {
+                var paidAmounts = await _unitOfWork.Repository<Invoice>().Query()
+                    .Where(i => refunds.Keys.Contains(i.Id))
+                    .Select(i => new { i.Id, i.AmountPaid })
+                    .ToDictionaryAsync(i => i.Id, i => i.AmountPaid, cancellationToken);
+                invoices = invoices.Where(i => !refunds.TryGetValue(i.Id, out var back) || back < paidAmounts[i.Id]).ToList();
+            }
+
             if (invoices.Count == 0)
             {
                 return [];
@@ -92,7 +111,7 @@ namespace iucs.readernest.application.Services
                 .Select(f => new { BookingId = f.DemoBookingId!.Value, ChildId = f.ChildId!.Value })
                 .ToListAsync(cancellationToken))
                 .GroupBy(f => f.BookingId)
-                .ToDictionary(g => g.Key, g => g.First().ChildId);
+                .ToDictionary(g => g.Key, g => g.Select(f => f.ChildId).Distinct().ToList());
 
             var children = await _unitOfWork.Repository<Child>().Query()
                 .Where(c => parentIds.Contains(c.ParentProfileId))
@@ -121,12 +140,16 @@ namespace iucs.readernest.application.Services
             var rows = new Dictionary<string, EnrolledStudentRowDto>(StringComparer.OrdinalIgnoreCase);
             // Payments that name their child first, so an unlinked second payment from the same
             // family is recognised as already counted.
-            var linked = invoices.Select(i => new
+            // One payment can cover siblings enrolled from the same demo booking: each is listed.
+            var linked = invoices.SelectMany(i =>
             {
-                Invoice = i,
-                Booking = bookings.GetValueOrDefault(i.Id),
-                ChildId = i.ChildId
-                    ?? (bookings.TryGetValue(i.Id, out var b) && childByBooking.TryGetValue(b.Id, out var c) ? c : (Guid?)null),
+                var booking = bookings.GetValueOrDefault(i.Id);
+                var ids = i.ChildId is { } own ? [own]
+                    : booking is not null && childByBooking.TryGetValue(booking.Id, out var enrolled) ? enrolled
+                    : [];
+                return ids.Count == 0
+                    ? [new { Invoice = i, Booking = booking, ChildId = (Guid?)null }]
+                    : ids.Select(id => new { Invoice = i, Booking = booking, ChildId = (Guid?)id }).ToArray();
             }).OrderByDescending(x => x.ChildId.HasValue).ToList();
             var countedParents = new HashSet<Guid>();
 
@@ -136,7 +159,9 @@ namespace iucs.readernest.application.Services
                 var family = children.Where(c => c.ParentProfileId == parentId).ToList();
                 var child = family.FirstOrDefault(c => c.Id == item.ChildId)
                     ?? family.FirstOrDefault(c => string.Equals(c.FirstName, item.Booking?.ChildName.Split(' ')[0], StringComparison.OrdinalIgnoreCase))
-                    ?? (family.Count == 1 ? family[0] : null);
+                    // Only when nothing names the student: a booking for a new sibling must not be
+                    // filed under the child the family already has.
+                    ?? (item.Booking is null && family.Count == 1 ? family[0] : null);
 
                 // Nothing says which child, and this family is already on the sheet.
                 if (child is null && item.Booking is null && countedParents.Contains(parentId))
@@ -430,12 +455,13 @@ namespace iucs.readernest.application.Services
             var sessions = await _unitOfWork.Repository<ClassSession>().Query()
                 .Where(s => s.TeacherProfileId == teacherProfileId
                     && s.BatchId != null
-                    && s.Status == SessionStatus.Completed
+                    // Cancelled too: staff may have corrected it, and it must not vanish again.
+                    && (s.Status == SessionStatus.Completed || s.Status == SessionStatus.Cancelled)
                     && s.ScheduledStartAtUtc >= fromUtc && s.ScheduledStartAtUtc < toUtc
                     && _unitOfWork.Repository<ClassSessionEventLog>().Query()
                         .Any(e => e.ClassSessionId == s.Id && e.EventType == ClassSessionEventType.StudentNoShow)
                     && !_unitOfWork.Repository<PayoutItem>().Query().Any(i => i.ClassSessionId == s.Id))
-                .Select(s => new { s.Id, s.ScheduledStartAtUtc, BatchName = s.Batch!.Name })
+                .Select(s => new { s.Id, s.ScheduledStartAtUtc, s.Status, BatchName = s.Batch!.Name })
                 .ToListAsync(cancellationToken);
 
             return sessions.OrderBy(s => s.ScheduledStartAtUtc).Select(s => new MyPayoutLineDto
@@ -443,10 +469,12 @@ namespace iucs.readernest.application.Services
                 Id = s.Id,
                 Date = s.ScheduledStartAtUtc,
                 ClassName = s.BatchName,
-                Label = "Not paid (student did not join)",
+                Label = s.Status == SessionStatus.Cancelled ? "Not paid (class cancelled)" : "Not paid (student did not join)",
                 Kind = "NotPaid",
                 Amount = 0m,
-                Reason = "The family did not join and did not cancel before the cut-off. The class counts as completed, with no make-up class and no pay.",
+                Reason = s.Status == SessionStatus.Cancelled
+                    ? "The family did not join. The class was later changed to Cancelled by staff, so there is no pay for it."
+                    : "The family did not join and did not cancel before the cut-off. The class counts as completed, with no make-up class and no pay.",
             }).ToList();
         }
     }

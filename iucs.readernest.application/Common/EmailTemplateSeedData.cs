@@ -421,7 +421,7 @@ namespace iucs.readernest.application.Common
                     <p>Your child's teacher <strong>{{TeacherName}}</strong> is on approved leave.</p>
                     <p>{{Count}} been cancelled:</p>
                     <ul>{{SessionsList}}</ul>
-                    <p>This is not an automatic reschedule — our team will reach out to arrange a make-up class.</p>
+                    <p>This class is not lost: a make-up class is added at the end of the course. You can see it in your schedule.</p>
                     """,
                     "TeacherName", "Count", "SessionsList"),
 

@@ -2928,8 +2928,18 @@ namespace iucs.readernest.api.Data
         {
             var seed = EmailTemplateSeedData.All.First(s => s.Key == "leave-notify-parent");
             var existing = await context.EmailTemplates.FirstOrDefaultAsync(t => t.Key == seed.Key);
-            if (existing is null || existing.HtmlBody.Contains("{{SessionsList}}"))
+            if (existing is null)
             {
+                return;
+            }
+
+            if (existing.HtmlBody.Contains("{{SessionsList}}"))
+            {
+                // Teacher leave now adds the make-up itself, so the old "our team will reach out"
+                // sentence is wrong. Only that sentence changes; an admin's other edits stay.
+                existing.HtmlBody = existing.HtmlBody.Replace(
+                    "<p>This is not an automatic reschedule — our team will reach out to arrange a make-up class.</p>",
+                    "<p>This class is not lost: a make-up class is added at the end of the course. You can see it in your schedule.</p>");
                 return;
             }
 

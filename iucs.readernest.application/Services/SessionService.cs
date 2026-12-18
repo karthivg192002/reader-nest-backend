@@ -429,7 +429,9 @@ namespace iucs.readernest.application.Services
             await _unitOfWork.SaveChangesAsync(cancellationToken);
 
             // A day marked as a holiday is not made up (the recurring schedule stays as it was).
-            if (request.AddMakeUp && !(request.Reason ?? string.Empty).Contains("holiday", StringComparison.OrdinalIgnoreCase))
+            // Exact text, for a calendar page still open from before it sent AddMakeUp = false; a
+            // reason that merely mentions a holiday ("family is on holiday") is made up as usual.
+            if (request.AddMakeUp && request.Reason != "Marked as holiday by coordinator")
             {
                 await AddMakeUpClassAsync(session.Id, cancellationToken: cancellationToken);
             }
@@ -474,6 +476,27 @@ namespace iucs.readernest.application.Services
             }
 
             var start = await NextAvailableCarryForwardSlotAsync(candidate, batchId, duration, cancellationToken);
+            // Never inside the teacher's approved leave: nobody would be there to teach it.
+            var leaves = await _unitOfWork.Repository<LeaveRequest>().Query()
+                .Where(l => l.TeacherProfileId == session.TeacherProfileId
+                    && l.Status == LeaveStatus.Approved && !l.IsClassWise && l.EndAtUtc > earliest)
+                .OrderBy(l => l.StartAtUtc)
+                .Select(l => new { l.StartAtUtc, l.EndAtUtc })
+                .ToListAsync(cancellationToken);
+            foreach (var leave in leaves)
+            {
+                if (leave.StartAtUtc < start.Add(duration) && leave.EndAtUtc > start)
+                {
+                    var after = start;
+                    while (after < leave.EndAtUtc)
+                    {
+                        after = after.AddDays(7);
+                    }
+
+                    start = await NextAvailableCarryForwardSlotAsync(after, batchId, duration, cancellationToken);
+                }
+            }
+
             var makeUp = new ClassSession
             {
                 BatchId = batchId,
@@ -509,6 +532,11 @@ namespace iucs.readernest.application.Services
             session.CancellationReason = CancelledBy.Reason(
                 await CancelledBy.DescribeAsync(_unitOfWork, _currentUser.UserId, cancellationToken),
                 $"changed from Completed — {request.Reason}");
+            // The automatic "marked completed, no make-up is given" note is no longer true.
+            if (session.Summary?.StartsWith("Marked completed:", StringComparison.Ordinal) == true)
+            {
+                session.Summary = null;
+            }
 
             // If this class is what finished the course, the batch is running again.
             var batch = await _unitOfWork.Repository<Batch>().GetByIdAsync(batchId, cancellationToken);
