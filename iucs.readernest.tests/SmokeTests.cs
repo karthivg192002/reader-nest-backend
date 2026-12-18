@@ -2262,6 +2262,35 @@ namespace iucs.readernest.tests
         }
 
         [Fact]
+        public async Task ParentDashboard_CancelledClasses_AreNotTakenOffTheTotal()
+        {
+            var (batch, course, session) = await SeedBatchWithSessionAsync(totalSessions: 3);
+            var parentUser = await _db.SeedUserAsync($"p-{Guid.NewGuid():N}@test.com", "x", UserRole.Parent);
+            var parent = new ParentProfile { UserId = parentUser.Id };
+            var child = new Child { ParentProfile = parent, FirstName = "Kid", LastName = "Count" };
+            _db.Context.AddRange(parent, child);
+            _db.Context.Add(new BatchEnrollment { BatchId = batch.Id, Child = child, Status = EnrollmentStatus.Active });
+            await _db.Context.SaveChangesAsync();
+            foreach (var days in new[] { 7, 14 })
+            {
+                _db.Context.Add(new ClassSession
+                {
+                    BatchId = batch.Id, TeacherProfileId = session.TeacherProfileId,
+                    ScheduledStartAtUtc = DateTime.UtcNow.AddDays(days), ScheduledEndAtUtc = DateTime.UtcNow.AddDays(days).AddHours(1),
+                });
+            }
+            session.ScheduledStartAtUtc = DateTime.UtcNow.AddDays(1);
+            session.ScheduledEndAtUtc = session.ScheduledStartAtUtc.AddHours(1);
+            session.Status = SessionStatus.Cancelled;
+            await _db.Context.SaveChangesAsync();
+
+            var dashboard = await new ParentPortalService(_db.UnitOfWork).GetDashboardAsync(parentUser.Id);
+
+            var summary = Assert.Single(dashboard.Children);
+            Assert.Equal((0, 3), (summary.ClassesCompleted, summary.ClassesRemaining));
+        }
+
+        [Fact]
         public async Task CreateQuizQuestion_RequiresExactlyOneCorrectOption()
         {
             var service = CreateQuizQuestionService();
