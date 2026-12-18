@@ -133,12 +133,16 @@ namespace iucs.readernest.application.Services
                 .ToDictionary(g => g.Key, g => g.First());
             // Every form the family filled in: a city or email left off one child's form is often
             // on another (a sibling, or one not yet approved).
-            var familyForms = (await _unitOfWork.Repository<EnrollmentForm>().Query()
-                .Where(f => parentIds.Contains(f.ParentProfileId))
+            var allForms = await _unitOfWork.Repository<EnrollmentForm>().Query()
                 .OrderByDescending(f => f.CreatedAtUtc)
                 .Select(f => new { f.ParentProfileId, f.FormDataJson })
-                .ToListAsync(cancellationToken))
-                .ToLookup(f => f.ParentProfileId, f => f.FormDataJson);
+                .ToListAsync(cancellationToken);
+            var familyForms = allForms.ToLookup(f => f.ParentProfileId, f => f.FormDataJson);
+            // The same family often holds a second parent account; its forms carry the same phone.
+            var formsByPhone = allForms
+                .Select(f => new { Phone = PhoneKey(JsonString(f.FormDataJson, "parentPhone")), f.FormDataJson })
+                .Where(f => f.Phone.Length == 10)
+                .ToLookup(f => f.Phone, f => f.FormDataJson);
 
             var endOfMonth = DateOnly.FromDateTime(toUtc.AddDays(-1));
             // A date of birth entered wrongly (e.g. this year) gives an age of 0-1; prefer any
@@ -188,6 +192,10 @@ namespace iucs.readernest.application.Services
                         ?? string.Join(", ", family.Select(c => $"{c.FirstName} {c.LastName}".Trim()));
                 var key = child is not null ? child.Id.ToString() : $"{parentId}|{name}";
 
+                var phone = FirstNonEmpty(parent?.Phone, form?.BookingPhone, item.Booking?.ParentPhone, JsonString(json, "parentPhone"));
+                // This account's own forms first, then any other form with the same phone number.
+                var related = familyForms[parentId].Concat(formsByPhone[PhoneKey(phone)]).ToList();
+
                 countedParents.Add(parentId);
                 rows.TryAdd(key, new EnrolledStudentRowDto
                 {
@@ -198,11 +206,11 @@ namespace iucs.readernest.application.Services
                         ?? FromDob(JsonString(json, "dob")),
                     ChildName = name,
                     Email = new[] { parent?.Email, JsonString(json, "parentEmail") }
-                        .Concat(familyForms[parentId].Select(f => JsonString(f, "parentEmail")))
+                        .Concat(related.Select(f => JsonString(f, "parentEmail")))
                         .Append(item.Booking?.ParentEmail)
                         .FirstOrDefault(e => !string.IsNullOrWhiteSpace(e) && ParentLogin.IsDeliverable(e))?.Trim() ?? "",
-                    Phone = FirstNonEmpty(parent?.Phone, form?.BookingPhone, item.Booking?.ParentPhone, JsonString(json, "parentPhone")),
-                    City = familyForms[parentId].Prepend(json)
+                    Phone = phone,
+                    City = related.Prepend(json)
                         .Select(f => ResolveCity(f, null))
                         .FirstOrDefault(c => c.Length > 0) ?? ResolveCity(null, parent?.Address),
                 });
@@ -217,18 +225,12 @@ namespace iucs.readernest.application.Services
         /// </summary>
         private static List<EnrolledStudentRowDto> MergeDuplicates(IEnumerable<EnrolledStudentRowDto> rows)
         {
-            static string Digits(string phone)
-            {
-                var digits = new string(phone.Where(char.IsDigit).ToArray());
-                return digits.Length > 10 ? digits[^10..] : digits;
-            }
-
             var merged = new List<EnrolledStudentRowDto>();
             foreach (var row in rows)
             {
                 var same = merged.FirstOrDefault(m =>
                     string.Equals(m.ChildName, row.ChildName, StringComparison.OrdinalIgnoreCase)
-                    && ((Digits(row.Phone).Length > 0 && Digits(m.Phone) == Digits(row.Phone))
+                    && ((PhoneKey(row.Phone).Length > 0 && PhoneKey(m.Phone) == PhoneKey(row.Phone))
                         || (row.Email.Length > 0 && string.Equals(m.Email, row.Email, StringComparison.OrdinalIgnoreCase))));
                 if (same is null)
                 {
@@ -243,6 +245,13 @@ namespace iucs.readernest.application.Services
             }
 
             return merged;
+        }
+
+        /// <summary>Last ten digits, so "+91 98765 43210" and "9876543210" match.</summary>
+        private static string PhoneKey(string? phone)
+        {
+            var digits = new string((phone ?? "").Where(char.IsDigit).ToArray());
+            return digits.Length > 10 ? digits[^10..] : digits;
         }
 
         private static int AgeOn(DateOnly dob, DateOnly on)
