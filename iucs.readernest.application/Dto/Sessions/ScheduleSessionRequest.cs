@@ -42,5 +42,8 @@ namespace iucs.readernest.application.Dto.Sessions
         [Required]
         [MaxLength(500)]
         public string Reason { get; set; } = null!;
+
+        /// <summary>Staff cancellations only: give a batch its class back at the end of the course.</summary>
+        public bool AddMakeUp { get; set; } = true;
     }
 }

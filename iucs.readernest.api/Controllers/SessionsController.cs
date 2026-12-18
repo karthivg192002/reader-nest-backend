@@ -318,6 +318,17 @@ namespace iucs.readernest.api.Controllers
             return Ok(await _sessionService.CancelAsync(id, request, cancellationToken));
         }
 
+        /// <summary>Staff correction of a batch class wrongly shown as Completed.</summary>
+        [HttpPost("{id:guid}/correct-to-cancelled")]
+        [HasPermission(PermissionModule.SessionCalendarManagement, PermissionAction.Edit)]
+        public async Task<ActionResult<ClassSessionDto>> CorrectToCancelled(
+            Guid id,
+            CancelSessionRequest request,
+            CancellationToken cancellationToken)
+        {
+            return Ok(await _sessionService.CorrectToCancelledAsync(id, request, cancellationToken));
+        }
+
         /// <summary>Parent cancels their own child's upcoming class; the teacher is emailed with the reason. No admin approval.</summary>
         [HttpPost("{id:guid}/parent-cancel")]
         [Authorize(Roles = nameof(UserRole.Parent))]

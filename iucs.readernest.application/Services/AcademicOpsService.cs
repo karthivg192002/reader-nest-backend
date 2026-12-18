@@ -758,6 +758,11 @@ namespace iucs.readernest.application.Services
                 changesJson: $"{{\"autoApproved\":true,\"sessionsCancelled\":{sessions.Count}}}", cancellationToken: cancellationToken);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
 
+            foreach (var session in sessions.OrderBy(s => s.ScheduledStartAtUtc))
+            {
+                await _sessionService.AddMakeUpClassAsync(session.Id, cancellationToken: cancellationToken);
+            }
+
             await NotifyClassWiseApprovalAsync(teacher, sessions, cancellationToken);
 
             leave.TeacherProfile = teacher;
@@ -1231,6 +1236,13 @@ namespace iucs.readernest.application.Services
                 changesJson: affectedCount > 0 ? $"{{\"sessionsCancelled\":{affectedCount}}}" : null,
                 cancellationToken: cancellationToken);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            // Every class the leave cancelled is given back, after the leave ends.
+            foreach (var session in affectedSessions.OrderBy(s => s.ScheduledStartAtUtc))
+            {
+                await _sessionService.AddMakeUpClassAsync(
+                    session.Id, leave.IsClassWise ? null : leave.EndAtUtc, cancellationToken);
+            }
 
             // The review is committed from here on; the notification fan-out must not be
             // torn down by the caller aborting the HTTP request (browser closed/navigated),

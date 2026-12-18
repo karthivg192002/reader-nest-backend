@@ -62,7 +62,7 @@ namespace iucs.readernest.api.Controllers
             using var wb = new XLWorkbook();
 
             var s = wb.Worksheets.Add("Summary");
-            var sh = new[] { "Teacher", "Total demos scheduled", "Conducted", "Teacher no-show", "Student no-show", "Cancelled / Rescheduled", "Not held yet", "Marked missed but recording exists" };
+            var sh = new[] { "Teacher", "Total demos scheduled", "Conducted", "Teacher no-show", "Student no-show", "Cancelled / Rescheduled", "Not held yet", "Marked missed but recording exists (teacher no-show ones count as Conducted)" };
             for (var c = 0; c < sh.Length; c++) s.Cell(1, c + 1).Value = sh[c];
             for (var r = 0; r < sheet.Summary.Count; r++)
             {

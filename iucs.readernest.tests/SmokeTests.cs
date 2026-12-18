@@ -1457,7 +1457,9 @@ namespace iucs.readernest.tests
 
             _db.Context.ChangeTracker.Clear();
             var afterApproval = await _db.Context.ClassSessions.ToListAsync();
-            Assert.All(afterApproval, s => Assert.Equal(SessionStatus.Cancelled, s.Status));
+            Assert.All(afterApproval.Where(s => s.CarriedForwardFromSessionId == null), s => Assert.Equal(SessionStatus.Cancelled, s.Status));
+            // Each cancelled class is given back as a make-up.
+            Assert.Equal(classCount, afterApproval.Count(s => s.Status == SessionStatus.CarriedForward && s.CarriedForwardFromSessionId != null));
         }
 
         [Fact]
@@ -2118,6 +2120,174 @@ namespace iucs.readernest.tests
             Assert.Equal(SessionStatus.Completed, original!.Status);
             Assert.DoesNotContain(_db.Context.ClassSessions.ToList(), s => s.CarriedForwardFromSessionId == session.Id);
             Assert.Empty(_db.Context.PayoutItems.ToList());
+        }
+
+        [Fact]
+        public async Task MyPayoutBreakdown_ShowsUnattendedClass_AsNotPaid_WithAReason()
+        {
+            var (_, _, session) = await SeedBatchWithSessionAsync(totalSessions: 2);
+            _db.CurrentUser.UserId = null;
+            await CreateSessionService().MarkNoShowSystemAsync(session.Id, NoShowParty.Student, "Auto-detected.");
+            var teacher = await _db.Context.TeacherProfiles.FindAsync(session.TeacherProfileId);
+            var local = TimeZoneInfo.ConvertTimeBySystemTimeZoneId(session.ScheduledStartAtUtc, "Asia/Kolkata");
+
+            var result = await new ClientReportsService(_db.UnitOfWork)
+                .GetMyPayoutBreakdownAsync(teacher!.UserId, local.Year, local.Month);
+
+            var line = Assert.Single(result.Lines);
+            Assert.Equal("NotPaid", line.Kind);
+            Assert.Equal(0m, line.Amount);
+            Assert.NotEmpty(line.Reason);
+            Assert.Equal((1, 0, 1), (result.TotalSessions, result.PayableSessions, result.UnpaidSessions));
+        }
+
+        [Fact]
+        public async Task CancelAsync_BatchClass_AddsOneMakeUp_AtTheEndOfTheCourse()
+        {
+            var (batch, _, session) = await SeedBatchWithSessionAsync(totalSessions: 2);
+
+            await CreateSessionService().CancelAsync(session.Id, new CancelSessionRequest { Reason = "Teacher unwell" });
+
+            var makeUp = Assert.Single(_db.Context.ClassSessions.ToList(), s => s.CarriedForwardFromSessionId == session.Id);
+            Assert.Equal(SessionStatus.CarriedForward, makeUp.Status);
+            Assert.Equal(batch.Id, makeUp.BatchId);
+            Assert.True(makeUp.ScheduledStartAtUtc > session.ScheduledStartAtUtc);
+            Assert.True(makeUp.ScheduledStartAtUtc > DateTime.UtcNow);
+        }
+
+        [Fact]
+        public async Task CancelAsync_HolidayOrMakeUpDeclined_AddsNoMakeUp()
+        {
+            var (_, _, session) = await SeedBatchWithSessionAsync(totalSessions: 2);
+
+            await CreateSessionService().CancelAsync(session.Id, new CancelSessionRequest { Reason = "Marked as holiday by coordinator" });
+
+            Assert.DoesNotContain(_db.Context.ClassSessions.ToList(), s => s.CarriedForwardFromSessionId == session.Id);
+        }
+
+        [Fact]
+        public async Task CorrectToCancelled_CompletedClass_IsCancelled_AndGivenBack()
+        {
+            var (_, _, session) = await SeedBatchWithSessionAsync(totalSessions: 2);
+            _db.CurrentUser.UserId = null;
+            await CreateSessionService().MarkNoShowSystemAsync(session.Id, NoShowParty.Student, "Auto-detected.");
+
+            var result = await CreateSessionService().CorrectToCancelledAsync(
+                session.Id, new CancelSessionRequest { Reason = "Parent cancelled by phone" });
+
+            Assert.Equal(SessionStatus.Cancelled, result.Status);
+            Assert.Null(result.Summary);
+            Assert.Single(_db.Context.ClassSessions.ToList(), s => s.CarriedForwardFromSessionId == session.Id);
+            var teacher = await _db.Context.TeacherProfiles.FindAsync(session.TeacherProfileId);
+            var local = TimeZoneInfo.ConvertTimeBySystemTimeZoneId(session.ScheduledStartAtUtc, "Asia/Kolkata");
+            var breakdown = await new ClientReportsService(_db.UnitOfWork)
+                .GetMyPayoutBreakdownAsync(teacher!.UserId, local.Year, local.Month);
+            Assert.Equal("Not paid (class cancelled)", Assert.Single(breakdown.Lines).Label);
+            await Assert.ThrowsAsync<DomainValidationException>(() => CreateSessionService().CorrectToCancelledAsync(
+                session.Id, new CancelSessionRequest { Reason = "again" }));
+        }
+
+        [Fact]
+        public async Task EnrolledStudentsReport_ListsEveryoneWhoPaidInTheMonth_NotOnlyFirstPayments()
+        {
+            var (billing, invoice) = await SeedInvoiceAsync(amount: 3000);
+            var child = new Child { ParentProfileId = invoice.ParentProfileId, FirstName = "Asha", LastName = "Returning" };
+            _db.Context.Add(child);
+            await _db.Context.SaveChangesAsync();
+
+            // An existing student: first paid two months ago, and pays again this month.
+            await billing.RecordPaymentAsync(invoice.Id, new RecordPaymentRequest { Amount = 3000 });
+            var earlier = await _db.Context.PaymentTransactions.SingleAsync(t => t.InvoiceId == invoice.Id);
+            earlier.PaidAtUtc = DateTime.UtcNow.AddMonths(-2);
+            await _db.Context.SaveChangesAsync();
+            var upgrade = await billing.CreateInvoiceAsync(new CreateInvoiceRequest
+            {
+                ParentProfileId = invoice.ParentProfileId, DepartmentId = WellKnownDepartments.Phonics, Amount = 5000,
+                DueDate = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(7)),
+            });
+            await billing.RecordPaymentAsync(upgrade.Id, new RecordPaymentRequest { Amount = 5000 });
+
+            var now = TimeZoneInfo.ConvertTimeBySystemTimeZoneId(DateTime.UtcNow, "Asia/Kolkata");
+            var reports = new ClientReportsService(_db.UnitOfWork);
+
+            var row = Assert.Single(await reports.GetEnrolledStudentsAsync(now.Year, now.Month));
+            Assert.Equal("Asha Returning", row.ChildName);
+
+            // Money returned in full takes the student off the sheet.
+            var paid = await _db.Context.PaymentTransactions.SingleAsync(x => x.InvoiceId == upgrade.Id);
+            var refund = new Refund { PaymentTransactionId = paid.Id, Amount = 5000, Reason = "Refund", Status = RefundStatus.Processed };
+            _db.Context.Add(refund);
+            await _db.Context.SaveChangesAsync();
+            Assert.Empty(await reports.GetEnrolledStudentsAsync(now.Year, now.Month));
+            _db.Context.Remove(refund);
+            await _db.Context.SaveChangesAsync();
+
+            // A paid family with no child record yet is still listed, not dropped.
+            _db.Context.Remove(child);
+            await _db.Context.SaveChangesAsync();
+            Assert.Single(await reports.GetEnrolledStudentsAsync(now.Year, now.Month));
+        }
+
+        [Fact]
+        public async Task CancelAsync_ReasonMentioningAHoliday_StillAddsAMakeUp_NotInsideTeacherLeave()
+        {
+            var (_, _, session) = await SeedBatchWithSessionAsync(totalSessions: 2);
+            var leaveEnd = DateTime.UtcNow.AddDays(30);
+            _db.Context.Add(new LeaveRequest
+            {
+                TeacherProfileId = session.TeacherProfileId, StartAtUtc = DateTime.UtcNow, EndAtUtc = leaveEnd,
+                Reason = "Away", Status = LeaveStatus.Approved,
+            });
+            await _db.Context.SaveChangesAsync();
+
+            await CreateSessionService().CancelAsync(session.Id, new CancelSessionRequest { Reason = "Family is on holiday" });
+
+            var makeUp = Assert.Single(_db.Context.ClassSessions.ToList(), s => s.CarriedForwardFromSessionId == session.Id);
+            Assert.True(makeUp.ScheduledStartAtUtc >= leaveEnd);
+        }
+
+        [Fact]
+        public async Task TeacherDemoSheet_CountsARecordedTeacherNoShow_AsConducted()
+        {
+            var (session, _) = await SeedDemoSessionAsync($"lead-{Guid.NewGuid():N}@test.com");
+            session.Status = SessionStatus.TeacherNoShow;
+            _db.Context.Add(new SessionRecording { ClassSessionId = session.Id, DurationSeconds = 900, StorageUrl = "r.mp4" });
+            await _db.Context.SaveChangesAsync();
+            var local = TimeZoneInfo.ConvertTimeBySystemTimeZoneId(session.ScheduledStartAtUtc, "Asia/Kolkata");
+
+            var sheet = await new ClientReportsService(_db.UnitOfWork).GetTeacherDemoSheetAsync(local.Year, local.Month);
+
+            var row = Assert.Single(sheet.Summary);
+            Assert.Equal((1, 0), (row.Conducted, row.TeacherNoShow));
+        }
+
+        [Fact]
+        public async Task ParentDashboard_CancelledClasses_AreNotTakenOffTheTotal()
+        {
+            var (batch, course, session) = await SeedBatchWithSessionAsync(totalSessions: 3);
+            var parentUser = await _db.SeedUserAsync($"p-{Guid.NewGuid():N}@test.com", "x", UserRole.Parent);
+            var parent = new ParentProfile { UserId = parentUser.Id };
+            var child = new Child { ParentProfile = parent, FirstName = "Kid", LastName = "Count" };
+            _db.Context.AddRange(parent, child);
+            _db.Context.Add(new BatchEnrollment { BatchId = batch.Id, Child = child, Status = EnrollmentStatus.Active });
+            await _db.Context.SaveChangesAsync();
+            foreach (var days in new[] { 7, 14 })
+            {
+                _db.Context.Add(new ClassSession
+                {
+                    BatchId = batch.Id, TeacherProfileId = session.TeacherProfileId,
+                    ScheduledStartAtUtc = DateTime.UtcNow.AddDays(days), ScheduledEndAtUtc = DateTime.UtcNow.AddDays(days).AddHours(1),
+                });
+            }
+            session.ScheduledStartAtUtc = DateTime.UtcNow.AddDays(1);
+            session.ScheduledEndAtUtc = session.ScheduledStartAtUtc.AddHours(1);
+            session.Status = SessionStatus.Cancelled;
+            await _db.Context.SaveChangesAsync();
+
+            var dashboard = await new ParentPortalService(_db.UnitOfWork).GetDashboardAsync(parentUser.Id);
+
+            var summary = Assert.Single(dashboard.Children);
+            Assert.Equal((0, 3), (summary.ClassesCompleted, summary.ClassesRemaining));
         }
 
         [Fact]
@@ -12724,6 +12894,19 @@ namespace iucs.readernest.tests
             Assert.Equal(AttendanceStatus.Absent, absence.Status);
             Assert.NotEqual(otherChild.Id, absence.ChildId);
             Assert.Contains(_emailSender.Sent, m => m.Subject.StartsWith("Izaan A won't attend") && m.Body.Contains("Travelling"));
+
+            // Once the class has run, the cancelling family sees it as Cancelled; the other family doesn't.
+            var portal = new ParentPortalService(_db.UnitOfWork);
+            async Task<SessionStatus> StatusFor(Guid userId) =>
+                (await portal.GetScheduleAsync(userId, DateTime.UtcNow.AddDays(-30), DateTime.UtcNow.AddDays(30)))
+                    .Single(s => s.Id == session.Id).Status;
+
+            Assert.Equal(SessionStatus.Scheduled, await StatusFor(parent.Id)); // upcoming: unchanged
+
+            (await _db.Context.ClassSessions.FirstAsync(s => s.Id == session.Id)).Status = SessionStatus.Completed;
+            await _db.Context.SaveChangesAsync();
+            Assert.Equal(SessionStatus.Cancelled, await StatusFor(parent.Id));
+            Assert.Equal(SessionStatus.Completed, await StatusFor(stranger.Id));
         }
 
         /// <summary>

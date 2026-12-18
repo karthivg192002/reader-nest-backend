@@ -428,6 +428,142 @@ namespace iucs.readernest.application.Services
             await _auditLog.StageAsync(AuditAction.Update, nameof(ClassSession), session.Id.ToString(), cancellationToken: cancellationToken);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
 
+            // A day marked as a holiday is not made up (the recurring schedule stays as it was).
+            // Exact text, for a calendar page still open from before it sent AddMakeUp = false; a
+            // reason that merely mentions a holiday ("family is on holiday") is made up as usual.
+            if (request.AddMakeUp && request.Reason != "Marked as holiday by coordinator")
+            {
+                await AddMakeUpClassAsync(session.Id, cancellationToken: cancellationToken);
+            }
+
+            return await GetAsync(session.Id, cancellationToken);
+        }
+
+        public async Task AddMakeUpClassAsync(
+            Guid sessionId,
+            DateTime? notBeforeUtc = null,
+            CancellationToken cancellationToken = default)
+        {
+            var session = await _unitOfWork.Repository<ClassSession>().Query()
+                .FirstOrDefaultAsync(s => s.Id == sessionId, cancellationToken);
+            if (session is not { Status: SessionStatus.Cancelled, BatchId: { } batchId } || session.Type == SessionType.Demo)
+            {
+                return;
+            }
+
+            var batch = await _unitOfWork.Repository<Batch>().Query()
+                .FirstOrDefaultAsync(b => b.Id == batchId, cancellationToken);
+            if (batch is not { Status: BatchStatus.Active }
+                || await _unitOfWork.Repository<ClassSession>().Query()
+                    .AnyAsync(s => s.CarriedForwardFromSessionId == sessionId, cancellationToken))
+            {
+                return;
+            }
+
+            var duration = session.ScheduledEndAtUtc - session.ScheduledStartAtUtc;
+            var lastClassStart = await _unitOfWork.Repository<ClassSession>().Query()
+                .Where(s => s.BatchId == batchId && s.Id != sessionId
+                    && (s.Status == SessionStatus.Scheduled || s.Status == SessionStatus.CarriedForward))
+                .MaxAsync(s => (DateTime?)s.ScheduledStartAtUtc, cancellationToken);
+            var anchor = lastClassStart is { } last && last > session.ScheduledStartAtUtc ? last : session.ScheduledStartAtUtc;
+
+            // Never in the past (a late correction) or inside the leave that caused the cancellation.
+            var earliest = notBeforeUtc is { } floor && floor > DateTime.UtcNow ? floor : DateTime.UtcNow;
+            var candidate = anchor.AddDays(7);
+            while (candidate <= earliest)
+            {
+                candidate = candidate.AddDays(7);
+            }
+
+            var start = await NextAvailableCarryForwardSlotAsync(candidate, batchId, duration, cancellationToken);
+            // Never inside the teacher's approved leave: nobody would be there to teach it.
+            var leaves = await _unitOfWork.Repository<LeaveRequest>().Query()
+                .Where(l => l.TeacherProfileId == session.TeacherProfileId
+                    && l.Status == LeaveStatus.Approved && !l.IsClassWise && l.EndAtUtc > earliest)
+                .OrderBy(l => l.StartAtUtc)
+                .Select(l => new { l.StartAtUtc, l.EndAtUtc })
+                .ToListAsync(cancellationToken);
+            foreach (var leave in leaves)
+            {
+                if (leave.StartAtUtc < start.Add(duration) && leave.EndAtUtc > start)
+                {
+                    var after = start;
+                    while (after < leave.EndAtUtc)
+                    {
+                        after = after.AddDays(7);
+                    }
+
+                    start = await NextAvailableCarryForwardSlotAsync(after, batchId, duration, cancellationToken);
+                }
+            }
+
+            var makeUp = new ClassSession
+            {
+                BatchId = batchId,
+                TeacherProfileId = session.TeacherProfileId,
+                Type = session.Type,
+                Status = SessionStatus.CarriedForward,
+                ScheduledStartAtUtc = start,
+                ScheduledEndAtUtc = start.Add(duration),
+                MeetingRoomId = session.MeetingRoomId,
+                CarriedForwardFromSessionId = sessionId,
+            };
+            await _unitOfWork.Repository<ClassSession>().AddAsync(makeUp, cancellationToken);
+            await _auditLog.StageAsync(AuditAction.Update, nameof(ClassSession), sessionId.ToString(),
+                changesJson: "{\"makeUpSession\":\"" + makeUp.Id + "\"}", cancellationToken: cancellationToken);
+            await _unitOfWork.SaveChangesAsync(cancellationToken);
+        }
+
+        public async Task<ClassSessionDto> CorrectToCancelledAsync(
+            Guid id,
+            CancelSessionRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            var session = await _unitOfWork.Repository<ClassSession>().TrackedQuery()
+                .FirstOrDefaultAsync(s => s.Id == id, cancellationToken)
+                ?? throw new NotFoundException(nameof(ClassSession), id);
+
+            if (session.Status != SessionStatus.Completed || session.BatchId is not { } batchId)
+            {
+                throw new DomainValidationException("Only a completed batch class can be changed to Cancelled.");
+            }
+
+            session.Status = SessionStatus.Cancelled;
+            session.CancellationReason = CancelledBy.Reason(
+                await CancelledBy.DescribeAsync(_unitOfWork, _currentUser.UserId, cancellationToken),
+                $"changed from Completed — {request.Reason}");
+            // The automatic "marked completed, no make-up is given" note is no longer true.
+            if (session.Summary?.StartsWith("Marked completed:", StringComparison.Ordinal) == true)
+            {
+                session.Summary = null;
+            }
+
+            // If this class is what finished the course, the batch is running again.
+            var batch = await _unitOfWork.Repository<Batch>().GetByIdAsync(batchId, cancellationToken);
+            if (batch is { Status: BatchStatus.Dormant, CompletedAtUtc: not null })
+            {
+                var totalSessions = await _unitOfWork.Repository<Course>().Query()
+                    .Where(c => c.Id == batch.CourseId)
+                    .Select(c => c.TotalSessions)
+                    .FirstOrDefaultAsync(cancellationToken);
+                var stillCompleted = await _unitOfWork.Repository<ClassSession>().Query()
+                    .CountAsync(s => s.BatchId == batchId && s.Id != id && s.Status == SessionStatus.Completed, cancellationToken);
+                if (stillCompleted < totalSessions)
+                {
+                    batch.Status = BatchStatus.Active;
+                    batch.CompletedAtUtc = null;
+                }
+            }
+
+            await _auditLog.StageAsync(AuditAction.Update, nameof(ClassSession), session.Id.ToString(),
+                changesJson: "{\"correctedFrom\":\"Completed\"}", cancellationToken: cancellationToken);
+            await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            if (request.AddMakeUp)
+            {
+                await AddMakeUpClassAsync(session.Id, cancellationToken: cancellationToken);
+            }
+
             return await GetAsync(session.Id, cancellationToken);
         }
 

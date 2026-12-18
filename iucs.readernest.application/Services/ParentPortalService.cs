@@ -92,11 +92,24 @@ namespace iucs.readernest.application.Services
                     .Where(s => s.BatchId != null && allBatchIds.Contains(s.BatchId.Value)
                                 && (s.Status == SessionStatus.Completed
                                     || s.Status == SessionStatus.Scheduled
-                                    || s.Status == SessionStatus.CarriedForward))
-                    .Select(s => new { BatchId = s.BatchId!.Value, s.Status, s.ScheduledStartAtUtc })
+                                    || s.Status == SessionStatus.CarriedForward
+                                    || s.Status == SessionStatus.Cancelled
+                                    || s.Status == SessionStatus.TeacherNoShow))
+                    .Select(s => new { s.Id, BatchId = s.BatchId!.Value, s.Status, s.ScheduledStartAtUtc, s.CancellationReason, s.CarriedForwardFromSessionId })
                     .ToListAsync(cancellationToken))
                 .GroupBy(s => s.BatchId)
                 .ToDictionary(g => g.Key, g => g.ToList());
+
+            // Cancelled or unheld classes that already have their make-up on the calendar.
+            var replaced = sessionsByBatch.Values.SelectMany(v => v)
+                .Where(s => s.CarriedForwardFromSessionId != null)
+                .Select(s => s.CarriedForwardFromSessionId!.Value)
+                .ToHashSet();
+            var courseTotalByActiveBatch = await _unitOfWork.Repository<Batch>().Query()
+                .Where(b => allBatchIds.Contains(b.Id) && b.Status == BatchStatus.Active)
+                .Select(b => new { b.Id, b.Course.TotalSessions })
+                .ToDictionaryAsync(b => b.Id, b => b.TotalSessions, cancellationToken);
+            var cancelledInAdvance = await GetCancelledInAdvanceAsync(childIds, cancellationToken);
 
             var attendanceByChild = await _unitOfWork.Repository<SessionAttendance>().Query()
                 .Where(a => a.ChildId != null && childIds.Contains(a.ChildId.Value))
@@ -123,6 +136,9 @@ namespace iucs.readernest.application.Services
                             continue;
                         }
 
+                        var done = 0;
+                        var ahead = 0;
+                        var notHeld = 0; // cancelled / unheld with no make-up: still owed
                         foreach (var s in sessions)
                         {
                             if (s.ScheduledStartAtUtc < enrolledAtUtc)
@@ -130,9 +146,30 @@ namespace iucs.readernest.application.Services
                                 continue; // happened before this child actually joined the batch
                             }
 
-                            if (s.Status == SessionStatus.Completed) completed++;
-                            else upcoming++; // Scheduled or CarriedForward
+                            if (s.Status is SessionStatus.Scheduled or SessionStatus.CarriedForward)
+                            {
+                                ahead++;
+                            }
+                            else if (s.Status == SessionStatus.Completed)
+                            {
+                                if (cancelledInAdvance.Contains((child.Id, s.Id))) notHeld++;
+                                else done++;
+                            }
+                            else if (!replaced.Contains(s.Id)
+                                // Classes dropped by a timetable change were re-created, not cancelled.
+                                && s.CancellationReason != SessionVisibility.ScheduleAdjustedReason
+                                && s.CancellationReason?.Contains(SessionVisibility.ScheduleRebuiltMarker) != true)
+                            {
+                                notHeld++;
+                            }
                         }
+
+                        completed += done;
+                        // A class that was not conducted is not taken off the child's total. Never
+                        // beyond the course's own class count, and only for a batch still running.
+                        upcoming += courseTotalByActiveBatch.TryGetValue(batchId, out var total)
+                            ? Math.Min(Math.Max(ahead, total - done), ahead + notHeld)
+                            : ahead;
                     }
                 }
 
@@ -235,6 +272,9 @@ namespace iucs.readernest.application.Services
             var activeRecordings = await SessionRecordingLookup.ActiveRecordingsBySessionAsync(
                 _unitOfWork, sessions.Select(s => s.Id), cancellationToken);
 
+            var cancelledInAdvance = await GetCancelledInAdvanceAsync(
+                enrollments.Select(e => e.ChildId).Distinct().ToList(), cancellationToken);
+
             return sessions
                 .Select(s =>
                 {
@@ -245,12 +285,35 @@ namespace iucs.readernest.application.Services
                     if (s.BatchId is { } batchId && childIdsByBatch.TryGetValue(batchId, out var childIds))
                     {
                         dto.ChildIds = childIds;
+                        // A group class this family cancelled still ran for the others, but for
+                        // them it is a cancelled class, never a Completed one (client, Dec 2026).
+                        // Display only, and only once it has run: an upcoming one stays joinable.
+                        if (s.Status == SessionStatus.Completed
+                            && childIds.All(c => cancelledInAdvance.Contains((c, s.Id))))
+                        {
+                            dto.Status = SessionStatus.Cancelled;
+                            dto.CancellationReason = CancelledBy.Reason("you (Parent)", "this class is not counted as used");
+                        }
                     }
                     dto.CancellationReason = CancelledBy.ForParent(dto.CancellationReason);
                     return dto;
                 })
                 .ToList();
         }
+
+        /// <summary>
+        /// Group classes a parent cancelled their own child from in advance: recorded as Absent
+        /// before the class began (attendance taken in class is recorded after it starts).
+        /// </summary>
+        private async Task<HashSet<(Guid ChildId, Guid SessionId)>> GetCancelledInAdvanceAsync(
+            List<Guid> childIds, CancellationToken cancellationToken) =>
+            (await _unitOfWork.Repository<SessionAttendance>().Query()
+                    .Where(a => a.ChildId != null && childIds.Contains(a.ChildId.Value)
+                        && a.Status == AttendanceStatus.Absent && a.CreatedAtUtc < a.ClassSession.ScheduledStartAtUtc)
+                    .Select(a => new { ChildId = a.ChildId!.Value, a.ClassSessionId })
+                    .ToListAsync(cancellationToken))
+                .Select(a => (a.ChildId, a.ClassSessionId))
+                .ToHashSet();
 
         /// <summary>Every folder shared with this parent, including all subfolders beneath them.</summary>
         private async Task<HashSet<Guid>> GetSharedFolderIdsAsync(Guid parentProfileId, CancellationToken cancellationToken)

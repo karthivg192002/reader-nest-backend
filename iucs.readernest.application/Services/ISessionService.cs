@@ -39,6 +39,16 @@ namespace iucs.readernest.application.Services
         /// </summary>
         Task<ClassSessionDto> CompleteAbandonedAsync(Guid id, DateTime teacherLeftAtUtc, CancellationToken cancellationToken = default);
 
+        /// <summary>
+        /// Adds the make-up class a cancelled batch class is owed, at the end of the course, so a
+        /// cancellation never reduces the classes remaining. Does nothing for demos, batches that
+        /// are no longer active, or a class that already has its make-up.
+        /// </summary>
+        Task AddMakeUpClassAsync(Guid sessionId, DateTime? notBeforeUtc = null, CancellationToken cancellationToken = default);
+
+        /// <summary>Staff correction: a batch class wrongly shown as Completed becomes Cancelled. Teacher pay is not changed.</summary>
+        Task<ClassSessionDto> CorrectToCancelledAsync(Guid id, CancelSessionRequest request, CancellationToken cancellationToken = default);
+
         Task<ClassSessionDto> CancelByParentAsync(Guid parentUserId, Guid sessionId, string reason, CancellationToken cancellationToken = default);
 
         /// <summary>
