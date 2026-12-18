@@ -2247,6 +2247,21 @@ namespace iucs.readernest.tests
         }
 
         [Fact]
+        public async Task TeacherDemoSheet_CountsARecordedTeacherNoShow_AsConducted()
+        {
+            var (session, _) = await SeedDemoSessionAsync($"lead-{Guid.NewGuid():N}@test.com");
+            session.Status = SessionStatus.TeacherNoShow;
+            _db.Context.Add(new SessionRecording { ClassSessionId = session.Id, DurationSeconds = 900, StorageUrl = "r.mp4" });
+            await _db.Context.SaveChangesAsync();
+            var local = TimeZoneInfo.ConvertTimeBySystemTimeZoneId(session.ScheduledStartAtUtc, "Asia/Kolkata");
+
+            var sheet = await new ClientReportsService(_db.UnitOfWork).GetTeacherDemoSheetAsync(local.Year, local.Month);
+
+            var row = Assert.Single(sheet.Summary);
+            Assert.Equal((1, 0), (row.Conducted, row.TeacherNoShow));
+        }
+
+        [Fact]
         public async Task CreateQuizQuestion_RequiresExactlyOneCorrectOption()
         {
             var service = CreateQuizQuestionService();

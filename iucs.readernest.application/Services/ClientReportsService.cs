@@ -100,7 +100,7 @@ namespace iucs.readernest.application.Services
 
             var bookings = (await _unitOfWork.Repository<DemoBooking>().Query()
                 .Where(b => b.InvoiceId != null && invoiceIds.Contains(b.InvoiceId.Value))
-                .Select(b => new { b.Id, InvoiceId = b.InvoiceId!.Value, b.ChildName, b.ChildAge, b.ParentPhone })
+                .Select(b => new { b.Id, InvoiceId = b.InvoiceId!.Value, b.ChildName, b.ChildAge, b.ParentPhone, b.ParentEmail })
                 .ToListAsync(cancellationToken))
                 .GroupBy(b => b.InvoiceId)
                 .ToDictionary(g => g.Key, g => g.First());
@@ -131,6 +131,14 @@ namespace iucs.readernest.application.Services
                 .ToListAsync(cancellationToken))
                 .GroupBy(f => f.ChildId)
                 .ToDictionary(g => g.Key, g => g.First());
+            // Every form the family filled in: a city or email left off one child's form is often
+            // on another (a sibling, or one not yet approved).
+            var familyForms = (await _unitOfWork.Repository<EnrollmentForm>().Query()
+                .Where(f => parentIds.Contains(f.ParentProfileId))
+                .OrderByDescending(f => f.CreatedAtUtc)
+                .Select(f => new { f.ParentProfileId, f.FormDataJson })
+                .ToListAsync(cancellationToken))
+                .ToLookup(f => f.ParentProfileId, f => f.FormDataJson);
 
             var endOfMonth = DateOnly.FromDateTime(toUtc.AddDays(-1));
             // A date of birth entered wrongly (e.g. this year) gives an age of 0-1; prefer any
@@ -189,13 +197,52 @@ namespace iucs.readernest.application.Services
                         ?? FromDob(JsonString(json, "childDateOfBirth"))
                         ?? FromDob(JsonString(json, "dob")),
                     ChildName = name,
-                    Email = parent is not null && ParentLogin.IsDeliverable(parent.Email) ? parent.Email : "",
+                    Email = new[] { parent?.Email, JsonString(json, "parentEmail") }
+                        .Concat(familyForms[parentId].Select(f => JsonString(f, "parentEmail")))
+                        .Append(item.Booking?.ParentEmail)
+                        .FirstOrDefault(e => !string.IsNullOrWhiteSpace(e) && ParentLogin.IsDeliverable(e))?.Trim() ?? "",
                     Phone = FirstNonEmpty(parent?.Phone, form?.BookingPhone, item.Booking?.ParentPhone, JsonString(json, "parentPhone")),
-                    City = ResolveCity(json, parent?.Address),
+                    City = familyForms[parentId].Prepend(json)
+                        .Select(f => ResolveCity(f, null))
+                        .FirstOrDefault(c => c.Length > 0) ?? ResolveCity(null, parent?.Address),
                 });
             }
 
-            return rows.Values.OrderBy(r => r.ChildName, StringComparer.OrdinalIgnoreCase).ToList();
+            return MergeDuplicates(rows.Values).OrderBy(r => r.ChildName, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        /// <summary>
+        /// The same child entered twice (two child records, or two parent accounts): same name and
+        /// the same phone or email. Listed once, keeping whatever either entry knows.
+        /// </summary>
+        private static List<EnrolledStudentRowDto> MergeDuplicates(IEnumerable<EnrolledStudentRowDto> rows)
+        {
+            static string Digits(string phone)
+            {
+                var digits = new string(phone.Where(char.IsDigit).ToArray());
+                return digits.Length > 10 ? digits[^10..] : digits;
+            }
+
+            var merged = new List<EnrolledStudentRowDto>();
+            foreach (var row in rows)
+            {
+                var same = merged.FirstOrDefault(m =>
+                    string.Equals(m.ChildName, row.ChildName, StringComparison.OrdinalIgnoreCase)
+                    && ((Digits(row.Phone).Length > 0 && Digits(m.Phone) == Digits(row.Phone))
+                        || (row.Email.Length > 0 && string.Equals(m.Email, row.Email, StringComparison.OrdinalIgnoreCase))));
+                if (same is null)
+                {
+                    merged.Add(row);
+                    continue;
+                }
+
+                same.Age ??= row.Age;
+                same.Email = FirstNonEmpty(same.Email, row.Email);
+                same.Phone = FirstNonEmpty(same.Phone, row.Phone);
+                same.City = FirstNonEmpty(same.City, row.City);
+            }
+
+            return merged;
         }
 
         private static int AgeOn(DateOnly dob, DateOnly on)
@@ -303,12 +350,17 @@ namespace iucs.readernest.application.Services
                 .GroupBy(b => b.SessionId)
                 .ToDictionary(g => g.Key, g => string.Join(", ", g.Select(x => x.ChildName).Distinct()));
 
-            var recorded = (await _unitOfWork.Repository<SessionRecording>().Query()
+            var recordedSeconds = (await _unitOfWork.Repository<SessionRecording>().Query()
                 .Where(r => ids.Contains(r.ClassSessionId))
                 .Select(r => new { r.ClassSessionId, r.DurationSeconds })
                 .ToListAsync(cancellationToken))
                 .GroupBy(r => r.ClassSessionId)
-                .ToDictionary(g => g.Key, g => (int)Math.Round(g.Sum(r => r.DurationSeconds ?? 0) / 60.0));
+                .ToDictionary(g => g.Key, g => g.Sum(r => r.DurationSeconds ?? 0));
+            var recorded = recordedSeconds.ToDictionary(x => x.Key, x => (int)Math.Round(x.Value / 60.0));
+            // Marked teacher no-show, yet 5+ minutes were recorded: the demo was held (the same rule
+            // the no-show detector now applies). Counted as conducted here; pay is not touched.
+            bool HeldDespiteNoShow(Guid id, SessionStatus st) =>
+                st == SessionStatus.TeacherNoShow && recordedSeconds.GetValueOrDefault(id) >= 5 * 60;
             bool Missed(SessionStatus st) => st is SessionStatus.TeacherNoShow or SessionStatus.StudentNoShow or SessionStatus.Cancelled;
 
             static string Label(SessionStatus s) => s switch
@@ -328,7 +380,7 @@ namespace iucs.readernest.application.Services
                 TeacherName = s.Teacher.Trim(),
                 DateTimeLabel = TimeZoneInfo.ConvertTimeFromUtc(s.ScheduledStartAtUtc, zone).ToString("dd MMM yyyy, h:mm tt"),
                 StudentName = students.TryGetValue(s.Id, out var n) ? n : "—",
-                Status = Label(s.Status),
+                Status = HeldDespiteNoShow(s.Id, s.Status) ? "Conducted (was marked teacher no-show)" : Label(s.Status),
                 RecordedMinutes = recorded.TryGetValue(s.Id, out var rm) ? rm : 0,
             }).ToList();
 
@@ -338,8 +390,8 @@ namespace iucs.readernest.application.Services
                 {
                     TeacherName = g.Key,
                     TotalScheduled = g.Count(),
-                    Conducted = g.Count(s => s.Status == SessionStatus.Completed),
-                    TeacherNoShow = g.Count(s => s.Status == SessionStatus.TeacherNoShow),
+                    Conducted = g.Count(s => s.Status == SessionStatus.Completed || HeldDespiteNoShow(s.Id, s.Status)),
+                    TeacherNoShow = g.Count(s => s.Status == SessionStatus.TeacherNoShow && !HeldDespiteNoShow(s.Id, s.Status)),
                     StudentNoShow = g.Count(s => s.Status == SessionStatus.StudentNoShow),
                     CancelledOrRescheduled = g.Count(s => s.Status is SessionStatus.Cancelled or SessionStatus.Rescheduled),
                     Other = g.Count(s => s.Status is SessionStatus.Scheduled or SessionStatus.CarriedForward or SessionStatus.InProgress),
