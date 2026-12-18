@@ -1457,7 +1457,9 @@ namespace iucs.readernest.tests
 
             _db.Context.ChangeTracker.Clear();
             var afterApproval = await _db.Context.ClassSessions.ToListAsync();
-            Assert.All(afterApproval, s => Assert.Equal(SessionStatus.Cancelled, s.Status));
+            Assert.All(afterApproval.Where(s => s.CarriedForwardFromSessionId == null), s => Assert.Equal(SessionStatus.Cancelled, s.Status));
+            // Each cancelled class is given back as a make-up.
+            Assert.Equal(classCount, afterApproval.Count(s => s.Status == SessionStatus.CarriedForward && s.CarriedForwardFromSessionId != null));
         }
 
         [Fact]
@@ -2137,6 +2139,46 @@ namespace iucs.readernest.tests
             Assert.Equal(0m, line.Amount);
             Assert.NotEmpty(line.Reason);
             Assert.Equal((1, 0, 1), (result.TotalSessions, result.PayableSessions, result.UnpaidSessions));
+        }
+
+        [Fact]
+        public async Task CancelAsync_BatchClass_AddsOneMakeUp_AtTheEndOfTheCourse()
+        {
+            var (batch, _, session) = await SeedBatchWithSessionAsync(totalSessions: 2);
+
+            await CreateSessionService().CancelAsync(session.Id, new CancelSessionRequest { Reason = "Teacher unwell" });
+
+            var makeUp = Assert.Single(_db.Context.ClassSessions.ToList(), s => s.CarriedForwardFromSessionId == session.Id);
+            Assert.Equal(SessionStatus.CarriedForward, makeUp.Status);
+            Assert.Equal(batch.Id, makeUp.BatchId);
+            Assert.True(makeUp.ScheduledStartAtUtc > session.ScheduledStartAtUtc);
+            Assert.True(makeUp.ScheduledStartAtUtc > DateTime.UtcNow);
+        }
+
+        [Fact]
+        public async Task CancelAsync_HolidayOrMakeUpDeclined_AddsNoMakeUp()
+        {
+            var (_, _, session) = await SeedBatchWithSessionAsync(totalSessions: 2);
+
+            await CreateSessionService().CancelAsync(session.Id, new CancelSessionRequest { Reason = "Marked as holiday by coordinator" });
+
+            Assert.DoesNotContain(_db.Context.ClassSessions.ToList(), s => s.CarriedForwardFromSessionId == session.Id);
+        }
+
+        [Fact]
+        public async Task CorrectToCancelled_CompletedClass_IsCancelled_AndGivenBack()
+        {
+            var (_, _, session) = await SeedBatchWithSessionAsync(totalSessions: 2);
+            _db.CurrentUser.UserId = null;
+            await CreateSessionService().MarkNoShowSystemAsync(session.Id, NoShowParty.Student, "Auto-detected.");
+
+            var result = await CreateSessionService().CorrectToCancelledAsync(
+                session.Id, new CancelSessionRequest { Reason = "Parent cancelled by phone" });
+
+            Assert.Equal(SessionStatus.Cancelled, result.Status);
+            Assert.Single(_db.Context.ClassSessions.ToList(), s => s.CarriedForwardFromSessionId == session.Id);
+            await Assert.ThrowsAsync<DomainValidationException>(() => CreateSessionService().CorrectToCancelledAsync(
+                session.Id, new CancelSessionRequest { Reason = "again" }));
         }
 
         [Fact]
