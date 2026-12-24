@@ -1,6 +1,7 @@
 using System.ComponentModel.DataAnnotations;
 using iucs.readernest.domain.Entities.Academics;
 using iucs.readernest.domain.Entities.Common;
+using iucs.readernest.domain.Entities.Sessions;
 using Microsoft.EntityFrameworkCore;
 
 namespace iucs.readernest.domain.Entities.Quizzes
@@ -14,6 +15,7 @@ namespace iucs.readernest.domain.Entities.Quizzes
     /// </summary>
     [Index(nameof(DepartmentId))]
     [Index(nameof(CourseId))]
+    [Index(nameof(ClassSessionId))]
     public class QuizQuestion : AuditEntity
     {
         public Guid DepartmentId { get; set; }
@@ -23,6 +25,17 @@ namespace iucs.readernest.domain.Entities.Quizzes
         public Guid? CourseId { get; set; }
 
         public Course? Course { get; set; }
+
+        /// <summary>
+        /// Set when a teacher prepared this question for one specific class ahead of time
+        /// (client request, 24 Dec 2026: "a teacher cannot prepare a quiz during the live class").
+        /// Such a question is shown first in that class's live quiz and is left out of the
+        /// course/department Quiz Bank, so one teacher's lesson questions don't leak into every
+        /// other class of the course.
+        /// </summary>
+        public Guid? ClassSessionId { get; set; }
+
+        public ClassSession? ClassSession { get; set; }
 
         [MaxLength(500)]
         public string Prompt { get; set; } = null!;

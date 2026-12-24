@@ -2405,6 +2405,79 @@ namespace iucs.readernest.tests
         }
 
         [Fact]
+        public async Task PreparedQuiz_ShowsFirstInItsOwnClass_AndNowhereElse()
+        {
+            var (batch, course, session) = await SeedBatchWithSessionAsync(totalSessions: 1);
+            var teacherUserId = _db.CurrentUser.UserId!.Value;
+            var otherClass = new ClassSession
+            {
+                BatchId = batch.Id, TeacherProfileId = session.TeacherProfileId, MeetingRoomId = "r-next",
+                ScheduledStartAtUtc = session.ScheduledStartAtUtc.AddDays(2), ScheduledEndAtUtc = session.ScheduledEndAtUtc.AddDays(2),
+            };
+            _db.Context.Add(otherClass);
+            await _db.Context.SaveChangesAsync();
+            var quizService = CreateQuizQuestionService();
+
+            var bankQuestion = await quizService.CreateAsync(new SaveQuizQuestionRequest
+            {
+                CourseId = course.Id,
+                Prompt = "Course bank question",
+                Options = [new() { Text = "A", IsCorrect = true }, new() { Text = "B", IsCorrect = false }],
+            });
+            var prepared1 = await quizService.CreatePreparedAsync(session.Id, teacherUserId, new SaveQuizQuestionRequest
+            {
+                Prompt = "Today's lesson question 1",
+                Options = [new() { Text = "cat", IsCorrect = true }, new() { Text = "dog", IsCorrect = false }],
+            });
+            var prepared2 = await quizService.CreatePreparedAsync(session.Id, teacherUserId, new SaveQuizQuestionRequest
+            {
+                Prompt = "Today's lesson question 2",
+                Options = [new() { Text = "red", IsCorrect = false }, new() { Text = "blue", IsCorrect = true }],
+            });
+
+            // Its own class: prepared questions first, in the order added, then the course bank.
+            var resolved = await quizService.GetForSessionAsync(session.Id, teacherUserId);
+            Assert.Equal([prepared1.Id, prepared2.Id, bankQuestion.Id], resolved.Select(q => q.Id).ToList());
+            Assert.Equal(session.Id, prepared1.ClassSessionId);
+            Assert.Equal(course.DepartmentId, prepared1.DepartmentId);
+
+            // Another class of the same course only gets the bank.
+            var other = await quizService.GetForSessionAsync(otherClass.Id, teacherUserId);
+            Assert.Equal(bankQuestion.Id, Assert.Single(other).Id);
+
+            // The admin Quiz Bank never lists class-prepared questions.
+            Assert.Equal(bankQuestion.Id, Assert.Single(await quizService.ListAsync(null, course.Id)).Id);
+
+            // Edit and delete stay inside this class.
+            var edited = await quizService.UpdatePreparedAsync(session.Id, prepared1.Id, teacherUserId, new SaveQuizQuestionRequest
+            {
+                Prompt = "Edited question",
+                Options = [new() { Text = "x", IsCorrect = false }, new() { Text = "y", IsCorrect = false }, new() { Text = "z", IsCorrect = true }],
+            });
+            Assert.Equal("Edited question", edited.Prompt);
+            Assert.Equal(3, edited.Options.Count);
+            await Assert.ThrowsAsync<NotFoundException>(
+                () => quizService.DeletePreparedAsync(otherClass.Id, prepared2.Id, teacherUserId));
+            await quizService.DeletePreparedAsync(session.Id, prepared2.Id, teacherUserId);
+            Assert.Equal([prepared1.Id], (await quizService.ListPreparedAsync(session.Id, teacherUserId)).Select(q => q.Id).ToList());
+        }
+
+        [Fact]
+        public async Task PreparedQuiz_RejectsSomeoneWhoIsNotThisClassesTeacher()
+        {
+            var (_, _, session) = await SeedBatchWithSessionAsync(totalSessions: 1);
+            await BecomeUnrelatedTeacherAsync();
+
+            await Assert.ThrowsAsync<ForbiddenException>(() => CreateQuizQuestionService().CreatePreparedAsync(
+                session.Id, _db.CurrentUser.UserId!.Value, new SaveQuizQuestionRequest
+                {
+                    Prompt = "Should not save",
+                    Options = [new() { Text = "A", IsCorrect = true }, new() { Text = "B", IsCorrect = false }],
+                }));
+            Assert.Empty(_db.Context.QuizQuestions.Where(q => q.ClassSessionId == session.Id).ToList());
+        }
+
+        [Fact]
         public async Task UpdateQuizQuestion_ReplacesTheOptionSetWholesale()
         {
             var question = await CreateQuizQuestionService().CreateAsync(new SaveQuizQuestionRequest

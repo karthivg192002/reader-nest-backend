@@ -78,6 +78,41 @@ namespace iucs.readernest.api.Controllers
             return Ok(await _quizQuestionService.GetForSessionAsync(sessionId, userId, cancellationToken));
         }
 
+        /// <summary>The quiz a teacher prepared ahead of time for this one class (shown first
+        /// when the quiz is launched in the live class). Its teacher, Admin or session staff only.</summary>
+        [HttpGet("for-session/{sessionId:guid}/prepared")]
+        [Authorize]
+        public async Task<ActionResult<IReadOnlyList<QuizQuestionDto>>> ListPrepared(Guid sessionId, CancellationToken cancellationToken)
+        {
+            return Ok(await _quizQuestionService.ListPreparedAsync(sessionId, CurrentUserId(), cancellationToken));
+        }
+
+        [HttpPost("for-session/{sessionId:guid}/prepared")]
+        [Authorize]
+        public async Task<ActionResult<QuizQuestionDto>> CreatePrepared(
+            Guid sessionId, SaveQuizQuestionRequest request, CancellationToken cancellationToken)
+        {
+            return Ok(await _quizQuestionService.CreatePreparedAsync(sessionId, CurrentUserId(), request, cancellationToken));
+        }
+
+        [HttpPut("for-session/{sessionId:guid}/prepared/{id:guid}")]
+        [Authorize]
+        public async Task<ActionResult<QuizQuestionDto>> UpdatePrepared(
+            Guid sessionId, Guid id, SaveQuizQuestionRequest request, CancellationToken cancellationToken)
+        {
+            return Ok(await _quizQuestionService.UpdatePreparedAsync(sessionId, id, CurrentUserId(), request, cancellationToken));
+        }
+
+        [HttpDelete("for-session/{sessionId:guid}/prepared/{id:guid}")]
+        [Authorize]
+        public async Task<IActionResult> DeletePrepared(Guid sessionId, Guid id, CancellationToken cancellationToken)
+        {
+            await _quizQuestionService.DeletePreparedAsync(sessionId, id, CurrentUserId(), cancellationToken);
+            return NoContent();
+        }
+
+        private Guid CurrentUserId() => Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+
         private const long MaxBulkImportBytes = 5 * 1024 * 1024;
 
         /// <summary>Columns: DepartmentName (required unless CourseName set), CourseName, Prompt, Option1..Option6, CorrectOptionNumber.</summary>

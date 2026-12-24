@@ -3753,6 +3753,10 @@ namespace iucs.readernest.domain.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("id");
 
+                    b.Property<Guid?>("ClassSessionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("class_session_id");
+
                     b.Property<Guid?>("CourseId")
                         .HasColumnType("uuid")
                         .HasColumnName("course_id");
@@ -3797,6 +3801,9 @@ namespace iucs.readernest.domain.Migrations
 
                     b.HasKey("Id")
                         .HasName("pk_quiz_questions");
+
+                    b.HasIndex("ClassSessionId")
+                        .HasDatabaseName("ix_quiz_questions_class_session_id");
 
                     b.HasIndex("CourseId")
                         .HasDatabaseName("ix_quiz_questions_course_id");
@@ -6516,6 +6523,12 @@ namespace iucs.readernest.domain.Migrations
 
             modelBuilder.Entity("iucs.readernest.domain.Entities.Quizzes.QuizQuestion", b =>
                 {
+                    b.HasOne("iucs.readernest.domain.Entities.Sessions.ClassSession", "ClassSession")
+                        .WithMany()
+                        .HasForeignKey("ClassSessionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("fk_quiz_questions_class_sessions_class_session_id");
+
                     b.HasOne("iucs.readernest.domain.Entities.Academics.Course", "Course")
                         .WithMany()
                         .HasForeignKey("CourseId")
@@ -6528,6 +6541,8 @@ namespace iucs.readernest.domain.Migrations
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired()
                         .HasConstraintName("fk_quiz_questions_departments_department_id");
+
+                    b.Navigation("ClassSession");
 
                     b.Navigation("Course");
 
