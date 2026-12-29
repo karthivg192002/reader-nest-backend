@@ -7,6 +7,7 @@ using iucs.readernest.domain.Entities.Academics;
 using iucs.readernest.domain.Entities.Admission;
 using iucs.readernest.domain.Entities.Quizzes;
 using iucs.readernest.domain.Entities.Sessions;
+using iucs.readernest.domain.Entities.Users;
 using iucs.readernest.domain.Enums;
 using iucs.readernest.domain.Repository;
 using Microsoft.EntityFrameworkCore;
@@ -36,6 +37,7 @@ namespace iucs.readernest.application.Services
                 .Include(q => q.Department)
                 .Include(q => q.Course)
                 .Include(q => q.Options)
+                .Where(q => q.ClassSessionId == null) // class-prepared questions belong to their class, not the bank
                 .AsQueryable();
 
             if (departmentId.HasValue)
@@ -140,43 +142,155 @@ namespace iucs.readernest.application.Services
         public async Task<IReadOnlyList<QuizQuestionDto>> GetForSessionAsync(
             Guid sessionId, Guid userId, CancellationToken cancellationToken = default)
         {
-            var session = await _unitOfWork.Repository<ClassSession>().Query()
-                .Include(s => s.Batch).ThenInclude(b => b!.Course)
-                .FirstOrDefaultAsync(s => s.Id == sessionId, cancellationToken)
-                ?? throw new NotFoundException(nameof(ClassSession), sessionId);
-
             if (!await _sessionService.IsSessionParticipantAsync(sessionId, userId, cancellationToken))
             {
                 throw new ForbiddenException("You do not have access to this session.");
             }
 
+            var (courseId, departmentId) = await ResolveSessionScopeAsync(sessionId, cancellationToken);
+
+            // This class's own prepared questions always come first, even when the class has no
+            // department to draw a bank from.
+            var questions = await _unitOfWork.Repository<QuizQuestion>().Query()
+                .Include(q => q.Department)
+                .Include(q => q.Course)
+                .Include(q => q.Options)
+                .Where(q => q.ClassSessionId == sessionId
+                    || (q.ClassSessionId == null && departmentId != null && q.DepartmentId == departmentId.Value
+                        && (q.CourseId == null || (courseId != null && q.CourseId == courseId))))
+                .OrderBy(q => q.ClassSessionId == null)  // prepared for this class first
+                .ThenBy(q => q.CourseId == null)         // then this course's bank, then the department's
+                .ThenBy(q => q.DisplayOrder)
+                .ThenBy(q => q.CreatedAtUtc)
+                .ToListAsync(cancellationToken);
+
+            return questions.Select(ToDto).ToList();
+        }
+
+        public async Task<IReadOnlyList<QuizQuestionDto>> ListPreparedAsync(Guid sessionId, Guid userId, CancellationToken cancellationToken = default)
+        {
+            await EnsureCanPrepareAsync(sessionId, userId, cancellationToken);
+            var questions = await _unitOfWork.Repository<QuizQuestion>().Query()
+                .Include(q => q.Department)
+                .Include(q => q.Course)
+                .Include(q => q.Options)
+                .Where(q => q.ClassSessionId == sessionId)
+                .OrderBy(q => q.DisplayOrder)
+                .ThenBy(q => q.CreatedAtUtc)
+                .ToListAsync(cancellationToken);
+            return questions.Select(ToDto).ToList();
+        }
+
+        public async Task<QuizQuestionDto> CreatePreparedAsync(
+            Guid sessionId, Guid userId, SaveQuizQuestionRequest request, CancellationToken cancellationToken = default)
+        {
+            await EnsureCanPrepareAsync(sessionId, userId, cancellationToken);
+            ValidateOptions(request.Options);
+            var (courseId, departmentId) = await ResolveSessionScopeAsync(sessionId, cancellationToken);
+            if (departmentId is null)
+            {
+                throw new DomainValidationException("This class has no department yet, so a quiz can't be prepared for it.");
+            }
+
+            var nextOrder = await _unitOfWork.Repository<QuizQuestion>().Query()
+                .Where(q => q.ClassSessionId == sessionId)
+                .Select(q => (int?)q.DisplayOrder)
+                .MaxAsync(cancellationToken) ?? -1;
+
+            var question = new QuizQuestion
+            {
+                DepartmentId = departmentId.Value,
+                CourseId = courseId,
+                ClassSessionId = sessionId,
+                Prompt = request.Prompt.Trim(),
+                DisplayOrder = nextOrder + 1,
+                Options = request.Options
+                    .Select((o, i) => new QuizQuestionOption { Text = o.Text.Trim(), IsCorrect = o.IsCorrect, DisplayOrder = i })
+                    .ToList(),
+            };
+            await _unitOfWork.Repository<QuizQuestion>().AddAsync(question, cancellationToken);
+            await _auditLog.StageAsync(AuditAction.Create, nameof(QuizQuestion), question.Id.ToString(), cancellationToken: cancellationToken);
+            await _unitOfWork.SaveChangesAsync(cancellationToken);
+            return await GetDtoAsync(question.Id, cancellationToken);
+        }
+
+        public async Task<QuizQuestionDto> UpdatePreparedAsync(
+            Guid sessionId, Guid id, Guid userId, SaveQuizQuestionRequest request, CancellationToken cancellationToken = default)
+        {
+            await EnsureCanPrepareAsync(sessionId, userId, cancellationToken);
+            ValidateOptions(request.Options);
+            var question = await _unitOfWork.Repository<QuizQuestion>().TrackedQuery()
+                .Include(q => q.Options)
+                .FirstOrDefaultAsync(q => q.Id == id && q.ClassSessionId == sessionId, cancellationToken)
+                ?? throw new NotFoundException(nameof(QuizQuestion), id);
+
+            question.Prompt = request.Prompt.Trim();
+            var optionRepo = _unitOfWork.Repository<QuizQuestionOption>();
+            foreach (var existing in question.Options.ToList())
+            {
+                optionRepo.Remove(existing);
+            }
+            question.Options = request.Options
+                .Select((o, i) => new QuizQuestionOption { QuizQuestionId = question.Id, Text = o.Text.Trim(), IsCorrect = o.IsCorrect, DisplayOrder = i })
+                .ToList();
+
+            await _auditLog.StageAsync(AuditAction.Update, nameof(QuizQuestion), question.Id.ToString(), cancellationToken: cancellationToken);
+            await _unitOfWork.SaveChangesAsync(cancellationToken);
+            return await GetDtoAsync(question.Id, cancellationToken);
+        }
+
+        public async Task DeletePreparedAsync(Guid sessionId, Guid id, Guid userId, CancellationToken cancellationToken = default)
+        {
+            await EnsureCanPrepareAsync(sessionId, userId, cancellationToken);
+            var exists = await _unitOfWork.Repository<QuizQuestion>()
+                .ExistsAsync(q => q.Id == id && q.ClassSessionId == sessionId, cancellationToken);
+            if (!exists)
+            {
+                throw new NotFoundException(nameof(QuizQuestion), id);
+            }
+            await DeleteAsync(id, cancellationToken);
+        }
+
+        /// <summary>Only someone running the class prepares its quiz: its own teacher, Admin, or
+        /// staff the session already lets in. Never a parent or student, even though they are
+        /// session participants for reading the quiz.</summary>
+        private async Task EnsureCanPrepareAsync(Guid sessionId, Guid userId, CancellationToken cancellationToken)
+        {
+            if (!await _unitOfWork.Repository<ClassSession>().ExistsAsync(s => s.Id == sessionId, cancellationToken))
+            {
+                throw new NotFoundException(nameof(ClassSession), sessionId);
+            }
+
+            var role = await _unitOfWork.Repository<User>().Query()
+                .Where(u => u.Id == userId)
+                .Select(u => (UserRole?)u.Role)
+                .FirstOrDefaultAsync(cancellationToken);
+            if (role is null or UserRole.Parent
+                || !await _sessionService.IsSessionParticipantAsync(sessionId, userId, cancellationToken))
+            {
+                throw new ForbiddenException("Only this class's teacher can prepare its quiz.");
+            }
+        }
+
+        /// <summary>The course and department a class's quiz draws from: its batch's course, or
+        /// for a demo (no batch) the department on its booking.</summary>
+        private async Task<(Guid? CourseId, Guid? DepartmentId)> ResolveSessionScopeAsync(Guid sessionId, CancellationToken cancellationToken)
+        {
+            var session = await _unitOfWork.Repository<ClassSession>().Query()
+                .Include(s => s.Batch).ThenInclude(b => b!.Course)
+                .FirstOrDefaultAsync(s => s.Id == sessionId, cancellationToken)
+                ?? throw new NotFoundException(nameof(ClassSession), sessionId);
+
             var courseId = session.Batch?.CourseId;
             var departmentId = session.Batch?.Course?.DepartmentId;
             if (departmentId is null)
             {
-                // Demo session — no batch/course, resolve the department from the booking instead.
                 departmentId = await _unitOfWork.Repository<DemoBooking>().Query()
                     .Where(b => b.ClassSessionId == sessionId)
                     .Select(b => b.DepartmentId)
                     .FirstOrDefaultAsync(cancellationToken);
             }
-
-            if (departmentId is null)
-            {
-                return []; // nothing to resolve a quiz bank against (e.g. a demo with no department set)
-            }
-
-            var questions = await _unitOfWork.Repository<QuizQuestion>().Query()
-                .Include(q => q.Department)
-                .Include(q => q.Course)
-                .Include(q => q.Options)
-                .Where(q => q.DepartmentId == departmentId.Value
-                    && (q.CourseId == null || (courseId != null && q.CourseId == courseId)))
-                .OrderBy(q => q.CourseId == null) // this course's own questions before the department-wide ones
-                .ThenBy(q => q.DisplayOrder)
-                .ToListAsync(cancellationToken);
-
-            return questions.Select(ToDto).ToList();
+            return (courseId, departmentId);
         }
 
         private const int MaxImportOptions = 6;
@@ -341,6 +455,7 @@ namespace iucs.readernest.application.Services
             DepartmentName = question.Department.Name,
             CourseId = question.CourseId,
             CourseName = question.Course?.Name,
+            ClassSessionId = question.ClassSessionId,
             Prompt = question.Prompt,
             DisplayOrder = question.DisplayOrder,
             Options = question.Options

@@ -84,6 +84,12 @@ namespace iucs.readernest.application.Services
         Task<InvoiceDto> CancelInvoiceAsync(Guid invoiceId, CancelInvoiceRequest request, CancellationToken cancellationToken = default);
 
         /// <summary>
+        /// Soft-deletes an invoice with its payments and refunds, so no screen, report or parent view
+        /// shows it again. Any fee suspension raised for it is lifted and its demo lead is unlinked.
+        /// </summary>
+        Task DeleteInvoiceAsync(Guid invoiceId, CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// Creates a shareable Pay Now link for an open invoice via the gateway,
         /// routed through the invoice's department payment account.
         /// </summary>

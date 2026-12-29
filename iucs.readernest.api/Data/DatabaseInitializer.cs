@@ -486,7 +486,7 @@ namespace iucs.readernest.api.Data
         /// confirmation). Only inserts a module row the role doesn't already have — an
         /// admin who has since edited/removed that module's grant is never overwritten.
         /// </summary>
-        private static async Task BackfillSystemRolePermissionsAsync(ReaderNestDbContext context)
+        public static async Task BackfillSystemRolePermissionsAsync(ReaderNestDbContext context)
         {
             var additions = RequiredSystemRolePermissions.All;
 
@@ -569,7 +569,7 @@ namespace iucs.readernest.api.Data
                     var grant = existingSubAdminGrants.FirstOrDefault(p => p.UserId == userId && p.Module == module.ToString());
                     if (grant is null)
                     {
-                        context.SubAdminPermissions.Add(new SubAdminPermission
+                        grant = new SubAdminPermission
                         {
                             UserId = userId,
                             Module = module.ToString(),
@@ -578,7 +578,11 @@ namespace iucs.readernest.api.Data
                             CanEdit = edit,
                             CanDelete = delete,
                             CanApprove = approve,
-                        });
+                        };
+                        context.SubAdminPermissions.Add(grant);
+                        // A later addition for the same module must update this row, not add a
+                        // second one: (user, module) is unique, and the duplicate stopped startup.
+                        existingSubAdminGrants.Add(grant);
                     }
                     else
                     {

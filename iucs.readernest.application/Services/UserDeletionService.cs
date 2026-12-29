@@ -163,12 +163,12 @@ namespace iucs.readernest.application.Services
                 if (count > 0) results.Add((table, label, count));
             }
 
-            var invoiceIds = await _unitOfWork.Repository<Invoice>().Query()
+            var invoiceIds = await _unitOfWork.Repository<Invoice>().Query().IgnoreQueryFilters()
                 .Where(i => i.ChildId == childId).Select(i => i.Id).ToListAsync(cancellationToken);
 
             if (invoiceIds.Count > 0)
             {
-                var txnIds = await _unitOfWork.Repository<PaymentTransaction>().Query()
+                var txnIds = await _unitOfWork.Repository<PaymentTransaction>().Query().IgnoreQueryFilters()
                     .Where(t => invoiceIds.Contains(t.InvoiceId)).Select(t => t.Id).ToListAsync(cancellationToken);
 
                 if (txnIds.Count > 0)
@@ -237,11 +237,11 @@ namespace iucs.readernest.application.Services
             }
 
             // Family-level invoices (no specific child) and their own payment/refund trail.
-            var invoiceIds = await _unitOfWork.Repository<Invoice>().Query()
+            var invoiceIds = await _unitOfWork.Repository<Invoice>().Query().IgnoreQueryFilters()
                 .Where(i => i.ParentProfileId == parentProfileId && i.ChildId == null).Select(i => i.Id).ToListAsync(cancellationToken);
             if (invoiceIds.Count > 0)
             {
-                var txnIds = await _unitOfWork.Repository<PaymentTransaction>().Query()
+                var txnIds = await _unitOfWork.Repository<PaymentTransaction>().Query().IgnoreQueryFilters()
                     .Where(t => invoiceIds.Contains(t.InvoiceId)).Select(t => t.Id).ToListAsync(cancellationToken);
                 if (txnIds.Count > 0)
                 {

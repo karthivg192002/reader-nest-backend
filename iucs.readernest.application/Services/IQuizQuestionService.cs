@@ -27,6 +27,16 @@ namespace iucs.readernest.application.Services
         /// <summary>Row-by-row. Columns: DepartmentName (required unless CourseName is set),
         /// CourseName (optional — narrows to one course), Prompt, Option1..Option6 (2-6 filled),
         /// CorrectOptionNumber (1-based index into the filled options).</summary>
+        /// <summary>The questions a teacher prepared ahead of time for this one class.</summary>
+        Task<IReadOnlyList<QuizQuestionDto>> ListPreparedAsync(Guid sessionId, Guid userId, CancellationToken cancellationToken = default);
+
+        /// <summary>Adds a question to this class's prepared quiz (its teacher, Admin or staff).</summary>
+        Task<QuizQuestionDto> CreatePreparedAsync(Guid sessionId, Guid userId, SaveQuizQuestionRequest request, CancellationToken cancellationToken = default);
+
+        Task<QuizQuestionDto> UpdatePreparedAsync(Guid sessionId, Guid id, Guid userId, SaveQuizQuestionRequest request, CancellationToken cancellationToken = default);
+
+        Task DeletePreparedAsync(Guid sessionId, Guid id, Guid userId, CancellationToken cancellationToken = default);
+
         Task<BulkImportResult> BulkImportAsync(Stream file, string fileName, CancellationToken cancellationToken = default);
 
         Task<string> ExportCsvAsync(Guid? departmentId, Guid? courseId, CancellationToken cancellationToken = default);

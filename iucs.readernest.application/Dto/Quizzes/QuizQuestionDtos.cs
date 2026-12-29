@@ -63,6 +63,9 @@ namespace iucs.readernest.application.Dto.Quizzes
 
         public string? CourseName { get; set; }
 
+        /// <summary>Set when a teacher prepared this question for one specific class.</summary>
+        public Guid? ClassSessionId { get; set; }
+
         public string Prompt { get; set; } = null!;
 
         public int DisplayOrder { get; set; }

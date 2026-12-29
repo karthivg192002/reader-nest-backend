@@ -2405,6 +2405,79 @@ namespace iucs.readernest.tests
         }
 
         [Fact]
+        public async Task PreparedQuiz_ShowsFirstInItsOwnClass_AndNowhereElse()
+        {
+            var (batch, course, session) = await SeedBatchWithSessionAsync(totalSessions: 1);
+            var teacherUserId = _db.CurrentUser.UserId!.Value;
+            var otherClass = new ClassSession
+            {
+                BatchId = batch.Id, TeacherProfileId = session.TeacherProfileId, MeetingRoomId = "r-next",
+                ScheduledStartAtUtc = session.ScheduledStartAtUtc.AddDays(2), ScheduledEndAtUtc = session.ScheduledEndAtUtc.AddDays(2),
+            };
+            _db.Context.Add(otherClass);
+            await _db.Context.SaveChangesAsync();
+            var quizService = CreateQuizQuestionService();
+
+            var bankQuestion = await quizService.CreateAsync(new SaveQuizQuestionRequest
+            {
+                CourseId = course.Id,
+                Prompt = "Course bank question",
+                Options = [new() { Text = "A", IsCorrect = true }, new() { Text = "B", IsCorrect = false }],
+            });
+            var prepared1 = await quizService.CreatePreparedAsync(session.Id, teacherUserId, new SaveQuizQuestionRequest
+            {
+                Prompt = "Today's lesson question 1",
+                Options = [new() { Text = "cat", IsCorrect = true }, new() { Text = "dog", IsCorrect = false }],
+            });
+            var prepared2 = await quizService.CreatePreparedAsync(session.Id, teacherUserId, new SaveQuizQuestionRequest
+            {
+                Prompt = "Today's lesson question 2",
+                Options = [new() { Text = "red", IsCorrect = false }, new() { Text = "blue", IsCorrect = true }],
+            });
+
+            // Its own class: prepared questions first, in the order added, then the course bank.
+            var resolved = await quizService.GetForSessionAsync(session.Id, teacherUserId);
+            Assert.Equal([prepared1.Id, prepared2.Id, bankQuestion.Id], resolved.Select(q => q.Id).ToList());
+            Assert.Equal(session.Id, prepared1.ClassSessionId);
+            Assert.Equal(course.DepartmentId, prepared1.DepartmentId);
+
+            // Another class of the same course only gets the bank.
+            var other = await quizService.GetForSessionAsync(otherClass.Id, teacherUserId);
+            Assert.Equal(bankQuestion.Id, Assert.Single(other).Id);
+
+            // The admin Quiz Bank never lists class-prepared questions.
+            Assert.Equal(bankQuestion.Id, Assert.Single(await quizService.ListAsync(null, course.Id)).Id);
+
+            // Edit and delete stay inside this class.
+            var edited = await quizService.UpdatePreparedAsync(session.Id, prepared1.Id, teacherUserId, new SaveQuizQuestionRequest
+            {
+                Prompt = "Edited question",
+                Options = [new() { Text = "x", IsCorrect = false }, new() { Text = "y", IsCorrect = false }, new() { Text = "z", IsCorrect = true }],
+            });
+            Assert.Equal("Edited question", edited.Prompt);
+            Assert.Equal(3, edited.Options.Count);
+            await Assert.ThrowsAsync<NotFoundException>(
+                () => quizService.DeletePreparedAsync(otherClass.Id, prepared2.Id, teacherUserId));
+            await quizService.DeletePreparedAsync(session.Id, prepared2.Id, teacherUserId);
+            Assert.Equal([prepared1.Id], (await quizService.ListPreparedAsync(session.Id, teacherUserId)).Select(q => q.Id).ToList());
+        }
+
+        [Fact]
+        public async Task PreparedQuiz_RejectsSomeoneWhoIsNotThisClassesTeacher()
+        {
+            var (_, _, session) = await SeedBatchWithSessionAsync(totalSessions: 1);
+            await BecomeUnrelatedTeacherAsync();
+
+            await Assert.ThrowsAsync<ForbiddenException>(() => CreateQuizQuestionService().CreatePreparedAsync(
+                session.Id, _db.CurrentUser.UserId!.Value, new SaveQuizQuestionRequest
+                {
+                    Prompt = "Should not save",
+                    Options = [new() { Text = "A", IsCorrect = true }, new() { Text = "B", IsCorrect = false }],
+                }));
+            Assert.Empty(_db.Context.QuizQuestions.Where(q => q.ClassSessionId == session.Id).ToList());
+        }
+
+        [Fact]
         public async Task UpdateQuizQuestion_ReplacesTheOptionSetWholesale()
         {
             var question = await CreateQuizQuestionService().CreateAsync(new SaveQuizQuestionRequest
@@ -5419,6 +5492,122 @@ namespace iucs.readernest.tests
             });
             await billing.RecordPaymentAsync(partPaid.Id, new RecordPaymentRequest { Amount = 1000 });
             await Assert.ThrowsAsync<DomainValidationException>(() => billing.CancelInvoiceAsync(partPaid.Id, new CancelInvoiceRequest()));
+        }
+
+        [Fact]
+        public async Task DeleteInvoice_SoftDeletesItWithItsPayments_AndHidesItEverywhere()
+        {
+            var (billing, invoice) = await SeedInvoiceAsync(amount: 3000);
+            await billing.RecordPaymentAsync(invoice.Id, new RecordPaymentRequest { Amount = 1000 });
+            var transaction = await _db.Context.PaymentTransactions.AsNoTracking().SingleAsync(t => t.InvoiceId == invoice.Id);
+            var refund = await billing.RequestRefundAsync(new RequestRefundRequest
+            {
+                PaymentTransactionId = transaction.Id, Amount = 100, Reason = "test",
+            });
+            _db.Context.FeeSuspensions.Add(new FeeSuspension
+            {
+                ParentProfileId = invoice.ParentProfileId, InvoiceId = invoice.Id,
+                Status = SuspensionStatus.Active, SuspendedAtUtc = DateTime.UtcNow,
+            });
+            var parentUserId = await _db.Context.ParentProfiles
+                .Where(p => p.Id == invoice.ParentProfileId).Select(p => p.UserId).SingleAsync();
+            _db.Context.Notifications.Add(new Notification
+            {
+                RecipientUserId = parentUserId, Body = $"Invoice {invoice.InvoiceNumber} is ready.",
+            });
+            await _db.Context.SaveChangesAsync();
+            var other = await billing.CreateInvoiceAsync(new CreateInvoiceRequest
+            {
+                ParentProfileId = invoice.ParentProfileId, DepartmentId = WellKnownDepartments.Phonics, Amount = 500,
+                DueDate = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(7)),
+            });
+
+            await billing.DeleteInvoiceAsync(invoice.Id);
+
+            var remaining = await billing.ListInvoicesAsync(null, null, 1, 50);
+            Assert.Equal(other.Id, Assert.Single(remaining.Items).Id);
+            Assert.Empty(await billing.ListInvoiceTransactionsAsync(invoice.Id));
+            Assert.DoesNotContain(await billing.ListRefundsAsync(), r => r.Id == refund.Id);
+            Assert.False(await _db.Context.PaymentTransactions.AnyAsync(t => t.InvoiceId == invoice.Id));
+            Assert.False(await _db.Context.Notifications.AnyAsync(n => n.Body.Contains(invoice.InvoiceNumber)));
+            Assert.Equal(SuspensionStatus.Lifted, (await _db.Context.FeeSuspensions.AsNoTracking().SingleAsync(s => s.InvoiceId == invoice.Id)).Status);
+            await Assert.ThrowsAsync<NotFoundException>(() => billing.GenerateInvoicePdfAsync(invoice.Id));
+            await Assert.ThrowsAsync<NotFoundException>(() => billing.RecordPaymentAsync(invoice.Id, new RecordPaymentRequest { Amount = 1 }));
+            await Assert.ThrowsAsync<NotFoundException>(() => billing.DeleteInvoiceAsync(invoice.Id));
+
+            // Soft delete: the rows are still in the database.
+            var row = await _db.Context.Invoices.IgnoreQueryFilters().AsNoTracking().SingleAsync(i => i.Id == invoice.Id);
+            Assert.True(row.IsDeleted);
+            Assert.NotNull(row.DeletedAtUtc);
+            Assert.Equal(1, await _db.Context.PaymentTransactions.IgnoreQueryFilters().CountAsync(t => t.InvoiceId == invoice.Id && t.IsDeleted));
+        }
+
+        [Fact]
+        public async Task DeleteInvoice_UnlinksItsDemoLead_SoANewPaymentLinkCanBeSent()
+        {
+            var (admission, demo, link) = await SeedAdmissionLinkAsync();
+            var oldToken = link.PaymentUrl.Split("/pay/")[1];
+            var invoiceId = link.Booking.InvoiceId!.Value;
+            var courseId = (await _db.Context.Invoices.AsNoTracking().SingleAsync(i => i.Id == invoiceId)).CourseId!.Value;
+            _db.Context.ChangeTracker.Clear();
+
+            await CreateBillingService().DeleteInvoiceAsync(invoiceId);
+
+            var booking = await _db.Context.DemoBookings.AsNoTracking().SingleAsync(b => b.Id == demo.Id);
+            Assert.Null(booking.InvoiceId);
+            Assert.Null(booking.PaymentToken);
+            Assert.Null(booking.PaymentLinkUrl);
+            Assert.Equal(ConversionStatus.FollowUpInProgress, booking.ConversionStatus);
+            await Assert.ThrowsAsync<NotFoundException>(() => admission.GetPublicPaymentAsync(oldToken));
+
+            var again = await admission.SendPaymentLinkAsync(demo.Id, new SendAdmissionPaymentLinkRequest { CourseId = courseId });
+            Assert.NotEqual(invoiceId, again.Booking.InvoiceId);
+        }
+
+        [Fact]
+        public async Task GatewayPaymentForADeletedInvoice_IsAudited_AndNotApplied()
+        {
+            var (billing, invoice) = await SeedInvoiceAsync(amount: 3000);
+            await billing.CreatePaymentLinkAsync(invoice.Id);
+            var reference = (await _db.Context.PaymentTransactions.AsNoTracking()
+                .SingleAsync(t => t.InvoiceId == invoice.Id)).GatewayTransactionId!;
+            _db.Context.ChangeTracker.Clear();
+            await billing.DeleteInvoiceAsync(invoice.Id);
+
+            await billing.SettleGatewayTransactionAsync(reference, succeeded: true, "pay_late", null);
+
+            Assert.False(await _db.Context.PaymentTransactions.AnyAsync(t => t.InvoiceId == invoice.Id));
+            var row = await _db.Context.Invoices.IgnoreQueryFilters().AsNoTracking().SingleAsync(i => i.Id == invoice.Id);
+            Assert.Equal(0, row.AmountPaid);
+            Assert.True(await _db.Context.AuditLogs.AnyAsync(a => a.ChangesJson != null && a.ChangesJson.Contains("paymentOnDeletedInvoice")));
+            await Assert.ThrowsAsync<NotFoundException>(
+                () => billing.SettleGatewayTransactionAsync("no-such-reference", succeeded: true, null, null));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task PermissionBackfill_GivesASubAdminEachMissingGrantOnce(bool roleAssigned)
+        {
+            // Startup crashed on the unique (user, module) index for a Relationship Manager, with the
+            // role or with none, who had no Support Tickets row.
+            var role = new RoleDefinition { Name = "sub-admin", DisplayName = "Parent Relationship Manager", IsSystem = true };
+            _db.Context.Add(role);
+            var user = await _db.SeedUserAsync($"rm-{Guid.NewGuid():N}@test.com", "x", UserRole.SubAdmin);
+            user.RoleDefinitionId = roleAssigned ? role.Id : null;
+            await _db.Context.SaveChangesAsync();
+
+            // Twice: the second run is the next restart.
+            for (var start = 0; start < 2; start++)
+            {
+                await iucs.readernest.api.Data.DatabaseInitializer.BackfillSystemRolePermissionsAsync(_db.Context);
+                await _db.Context.SaveChangesAsync();
+            }
+
+            var grants = await _db.Context.SubAdminPermissions.AsNoTracking().Where(p => p.UserId == user.Id).ToListAsync();
+            Assert.Equal(grants.Count, grants.Select(g => g.Module).Distinct().Count());
+            var tickets = Assert.Single(grants, g => g.Module == PermissionModule.SupportTickets.ToString());
+            Assert.True(tickets.CanView && tickets.CanEdit);
         }
 
         [Fact]
