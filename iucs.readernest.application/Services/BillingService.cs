@@ -9,6 +9,8 @@ using iucs.readernest.domain.Common;
 using iucs.readernest.domain.Entities.Academics;
 using iucs.readernest.domain.Entities.Admission;
 using iucs.readernest.domain.Entities.Billing;
+using iucs.readernest.domain.Entities.Common;
+using iucs.readernest.domain.Entities.Communication;
 using iucs.readernest.domain.Entities.Integrations;
 using iucs.readernest.domain.Entities.Settings;
 using iucs.readernest.domain.Entities.Users;
@@ -1203,8 +1205,30 @@ namespace iucs.readernest.application.Services
                     .FirstOrDefaultAsync(
                         t => t.GatewayTransactionId == gatewayReference
                             || (t.GatewayTransactionId != null && t.GatewayTransactionId.StartsWith(prefix)),
-                        ct)
-                    ?? throw new NotFoundException($"No payment transaction matches gateway reference '{gatewayReference}'.");
+                        ct);
+
+                if (transaction is null)
+                {
+                    // A link for a since-deleted invoice can still be paid at the gateway. Nothing is
+                    // applied, but the money is recorded in the audit trail so it can be returned.
+                    var deleted = await _unitOfWork.Repository<PaymentTransaction>().Query()
+                        .IgnoreQueryFilters()
+                        .FirstOrDefaultAsync(
+                            t => t.IsDeleted
+                                && (t.GatewayTransactionId == gatewayReference
+                                    || (t.GatewayTransactionId != null && t.GatewayTransactionId.StartsWith(prefix))),
+                            ct)
+                        ?? throw new NotFoundException($"No payment transaction matches gateway reference '{gatewayReference}'.");
+                    if (succeeded && deleted.Status != TransactionStatus.Success)
+                    {
+                        await _auditLog.StageAsync(AuditAction.Payment, nameof(Invoice), deleted.InvoiceId.ToString(),
+                            changesJson: $"{{\"paymentOnDeletedInvoice\":\"{gatewayReference}\",\"amount\":{deleted.Amount}}}",
+                            cancellationToken: ct);
+                        await _unitOfWork.SaveChangesAsync(ct);
+                    }
+
+                    return null;
+                }
 
                 if (transaction.Status != TransactionStatus.Pending)
                 {
@@ -2214,6 +2238,88 @@ namespace iucs.readernest.application.Services
             await _unitOfWork.SaveChangesAsync(cancellationToken);
 
             return (await WithDtoIncludes(_unitOfWork.Repository<Invoice>().Query()).FirstAsync(i => i.Id == invoice.Id, cancellationToken)).ToDto();
+        }
+
+        public async Task DeleteInvoiceAsync(Guid invoiceId, CancellationToken cancellationToken = default)
+        {
+            // Serializable for the same reason RecordPaymentAsync is: a payment settling while the
+            // invoice is being deleted must not leave a live payment on a deleted invoice.
+            await _unitOfWork.ExecuteInSerializableTransactionAsync(async ct =>
+            {
+                var invoice = await _unitOfWork.Repository<Invoice>().GetByIdAsync(invoiceId, ct)
+                    ?? throw new NotFoundException(nameof(Invoice), invoiceId);
+                var now = DateTime.UtcNow;
+
+                // Flags are set by hand rather than through Remove(): removing a tracked principal
+                // makes EF null the foreign keys of its tracked dependents, losing the history.
+                void SoftDelete<TEntity>(TEntity entity) where TEntity : BaseEntity
+                {
+                    entity.IsDeleted = true;
+                    entity.DeletedAtUtc = now;
+                    _unitOfWork.Repository<TEntity>().Update(entity);
+                }
+
+                var transactions = await _unitOfWork.Repository<PaymentTransaction>().TrackedQuery()
+                    .Where(t => t.InvoiceId == invoice.Id)
+                    .ToListAsync(ct);
+                var transactionIds = transactions.Select(t => t.Id).ToList();
+                var refunds = await _unitOfWork.Repository<Refund>().TrackedQuery()
+                    .Where(r => transactionIds.Contains(r.PaymentTransactionId))
+                    .ToListAsync(ct);
+                refunds.ForEach(SoftDelete);
+                transactions.ForEach(SoftDelete);
+
+                var suspensions = await _unitOfWork.Repository<FeeSuspension>().TrackedQuery()
+                    .Where(s => s.InvoiceId == invoice.Id && s.Status == SuspensionStatus.Active)
+                    .ToListAsync(ct);
+                foreach (var suspension in suspensions)
+                {
+                    suspension.Status = SuspensionStatus.Lifted;
+                    suspension.LiftedAtUtc = now;
+                }
+
+                // The lead goes back to follow-up so a fresh payment link can be issued; a lead that
+                // already moved on (ready for enrollment, enrolled, not interested) keeps its status.
+                var bookings = await _unitOfWork.Repository<DemoBooking>().TrackedQuery()
+                    .Where(b => b.InvoiceId == invoice.Id)
+                    .ToListAsync(ct);
+                foreach (var booking in bookings)
+                {
+                    booking.InvoiceId = null;
+                    booking.PaymentToken = null;
+                    booking.PaymentLinkUrl = null;
+                    if (booking.ConversionStatus is ConversionStatus.PaymentPending
+                        or ConversionStatus.PartiallyPaid or ConversionStatus.PaymentReceived)
+                    {
+                        booking.ConversionStatus = ConversionStatus.FollowUpInProgress;
+                    }
+                }
+
+                // Portal notifications quoting the invoice number would otherwise still show it.
+                var number = invoice.InvoiceNumber;
+                var notifications = await _unitOfWork.Repository<Notification>().TrackedQuery()
+                    .Where(n => n.Body.Contains(number) || (n.Subject != null && n.Subject.Contains(number)))
+                    .ToListAsync(ct);
+                notifications.ForEach(SoftDelete);
+
+                SoftDelete(invoice);
+
+                await _auditLog.StageAsync(AuditAction.Delete, nameof(Invoice), invoice.Id.ToString(),
+                    changesJson: System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        note = "Invoice deleted",
+                        invoiceNumber = number,
+                        invoice.Amount,
+                        invoice.AmountPaid,
+                        payments = transactions.Count,
+                        refunds = refunds.Count,
+                        liftedSuspensions = suspensions.Count,
+                        unlinkedLeads = bookings.Select(b => b.Id),
+                    }),
+                    cancellationToken: ct);
+                await _unitOfWork.SaveChangesAsync(ct);
+                return true;
+            }, cancellationToken);
         }
 
         public async Task<SubscriptionDto> CancelSubscriptionAsync(Guid id, CancellationToken cancellationToken = default)

@@ -83,6 +83,15 @@ namespace iucs.readernest.api.Controllers
             return Ok(await _billingService.CancelInvoiceAsync(id, request, cancellationToken));
         }
 
+        /// <summary>Soft-deletes the invoice: it disappears from staff and parent views and from reports.</summary>
+        [HttpDelete("{id:guid}")]
+        [HasPermission(PermissionModule.BillingFinance, PermissionAction.Delete)]
+        public async Task<IActionResult> Delete(Guid id, CancellationToken cancellationToken)
+        {
+            await _billingService.DeleteInvoiceAsync(id, cancellationToken);
+            return NoContent();
+        }
+
         /// <summary>Successful payments on this invoice — what a refund can be requested against.</summary>
         [HttpGet("{id:guid}/transactions")]
         [HasPermission(PermissionModule.BillingFinance, PermissionAction.View)]
